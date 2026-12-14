@@ -3,6 +3,33 @@
 All notable changes to NomadFS. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0, a minor version may break compatibility.
 
+## 0.8.3 - 2026-12-14
+
+Devices on 0.4.0 and later work together. You can now download a whole folder, with everything
+inside it, from the swarm folder or from another device's share.
+
+### Added
+
+- **Download folder** in the app (desktop and Android), on a folder's row in the swarm folder and
+  in a device's shared folders. It keeps the folder's tree, shows files and bytes as they arrive,
+  and keeps going when one file fails; the finished download says how many failed and why. Select
+  several rows in the swarm folder to download them together. Up to four folder downloads run at once.
+- `nomadfs swarm get <folder> --to <dest>` downloads a swarm folder from the command line. Ctrl-C
+  stops it.
+- The mobile library can download folders: `nomadfs_get_swarm_folder` and `nomadfs_get_share_folder`
+  with progress and cancel tokens (`nomadfs_cancel_new`, `nomadfs_cancel_set`,
+  `nomadfs_cancel_folders`), in the C header and the Java and Swift bindings, with new status codes
+  for canceled, existing destination, too large, no space, permission denied and invalid data.
+
+### Safety
+
+- Every name in a folder is checked before anything is written. Names this system can't hold, such
+  as `aux` or `a:b` on Windows, are skipped and listed. Folders are capped at 100,000 files,
+  100,000 folders and 64 levels.
+- A canceled or failed folder download removes only the folder it created. If that folder was moved
+  or replaced meanwhile, it is left alone and the app or the command line says so. Deleting a
+  downloaded folder from the Downloads view also refuses a folder that was replaced.
+
 ## 0.8.2 - 2026-11-25
 
 Devices on 0.4.0 and later work together. Other programs on your computer can now reach your files

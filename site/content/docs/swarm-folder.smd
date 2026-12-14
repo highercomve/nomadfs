@@ -23,7 +23,9 @@ with and when. From there:
 - **Add file…** picks a file with the system picker and adds it.
 - **New folder** creates a folder at the current place in the breadcrumbs.
 - Each row can be downloaded, renamed or deleted; tapping a file opens the same
-  viewer as browsing a device.
+  viewer as browsing a device. **Download folder** saves a whole folder with its
+  tree (see [downloading]($link.page('docs/shared-folders').ref('opening'))); select
+  several rows to download them together.
 - The **Added by** column (on wide windows) names the device that added each
   file.
 
@@ -186,6 +188,7 @@ when a file's data is on no reachable device.
 nomadfs swarm status
 nomadfs swarm ls notes                            # JSON, with etags
 nomadfs swarm get notes/todo.md > todo.md
+nomadfs swarm get Trips/2024 --to ~/Trips          # a whole folder, with its tree
 nomadfs swarm put notes/todo.md todo.md --if-match <etag>
 nomadfs swarm put notes/new.md --create < new.md
 nomadfs swarm rm notes/old.md --if-match <etag>
