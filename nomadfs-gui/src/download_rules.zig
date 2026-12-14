@@ -5,7 +5,7 @@ pub const Item = enum { file, folder };
 pub const interrupted_message = "Interrupted: NomadFS stopped";
 
 pub fn sameFolder(saved_inode: u64, kind: std.Io.File.Kind, inode: std.Io.File.INode) bool {
-    return saved_inode != 0 and kind == .directory and @as(u64, @truncate(@as(u128, inode))) == saved_inode;
+    return saved_inode != 0 and kind == .directory and inodeId(inode) == saved_inode;
 }
 
 pub const handle_identity_version = 1;
@@ -91,4 +91,11 @@ test "partial downloads report failed items with the right plural" {
     const two = try partialMessage(alloc, 2, "source offline");
     defer alloc.free(two);
     try std.testing.expectEqualStrings("2 items couldn't be downloaded (first: source offline)", two);
+}
+
+/// A file's inode as a u64 on every OS: Windows reports a signed file index.
+fn inodeId(inode: std.Io.File.INode) u64 {
+    const Bits = std.meta.Int(.unsigned, @bitSizeOf(std.Io.File.INode));
+    const bits: Bits = @bitCast(inode);
+    return if (@bitSizeOf(Bits) > 64) @truncate(bits) else bits;
 }

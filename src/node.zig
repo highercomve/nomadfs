@@ -921,7 +921,7 @@ pub const Node = struct {
         const root = try parent.openDir(io, leaf, .{ .follow_symlinks = false });
         defer root.close(io);
         root_inode = (try root.stat(io)).inode;
-        if (progress.on_created) |created| created(progress.ctx, @truncate(@as(u128, root_inode.?)));
+        if (progress.on_created) |created| created(progress.ctx, inodeId(root_inode.?));
 
         var result: FolderResult = .{};
         var failed: std.ArrayList([]const u8) = .empty;
@@ -974,6 +974,13 @@ pub const Node = struct {
         defer if (slash != null) dir.close(io);
         const name = if (slash) |split| file.rel_path[split + 1 ..] else file.rel_path;
         return self.saveFileAt(allocator, chunk, file.source, dir, name, file.size, progress);
+    }
+
+    /// A file's inode as a u64 on every OS: Windows reports a signed file index.
+    pub fn inodeId(inode: std.Io.File.INode) u64 {
+        const Bits = std.meta.Int(.unsigned, @bitSizeOf(std.Io.File.INode));
+        const bits: Bits = @bitCast(inode);
+        return if (@bitSizeOf(Bits) > 64) @truncate(bits) else bits;
     }
 
     /// Deletes a failed saveFolder's output, but only the folder it created:
@@ -2339,7 +2346,7 @@ test "Node.saveFolder reports the opened root identity once before copying entri
     defer root.close(testing.io);
     const st = try root.stat(testing.io);
     try testing.expectEqual(@as(usize, 1), created.calls);
-    try testing.expectEqual(@as(u64, @truncate(@as(u128, st.inode))), created.identity);
+    try testing.expectEqual(Node.inodeId(st.inode), created.identity);
     try testing.expect(!created.child_exists);
     try testing.expectEqual(.directory, (try root.statFile(testing.io, "child", .{})).kind);
 }
