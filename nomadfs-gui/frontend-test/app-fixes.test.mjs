@@ -65,8 +65,8 @@ test('glm-3 askDialog queues shared handlers', async () => {
 test('glm-10 downloads errors preserve destination', async () => {
   el('downloads-where').textContent='Saved in here';
   const messages=[];
-  const c=context({invoke:async()=>{throw 'failure'},snack:x=>messages.push(x),errText:x=>'formatted '+x,renderDownloads(){}});
-  vm.runInContext(fn('async function loadDownloads(', '/** The download progress events'),c);
+  const c=context({downloads:new Map(),invoke:async()=>{throw 'failure'},snack:x=>messages.push(x),errText:x=>'formatted '+x,renderDownloads(){}});
+  vm.runInContext(fn('let downloadsFolder =', '/** The download progress events'),c);
   await vm.runInContext('loadDownloads()',c);
   assert.equal(el('downloads-where').textContent,'Saved in here');
   assert.deepEqual(messages,["Couldn't load downloads: formatted failure"]);

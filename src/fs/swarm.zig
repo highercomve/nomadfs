@@ -1079,6 +1079,19 @@ pub const SwarmFolder = struct {
         return out;
     }
 
+    /// Bounded recursive listing including explicit directories. Allocated in `arena`.
+    pub fn listDownloadUnder(self: *SwarmFolder, arena: std.mem.Allocator, dir: []const u8, limit: usize) ![]Item {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const found = try self.manifest.downloadEntries(arena, dir, limit);
+        const out = try arena.alloc(Item, found.len);
+        for (found, out) |e, *o| {
+            o.* = try itemOf(arena, e);
+            o.dir = e.kind == .dir;
+        }
+        return out;
+    }
+
     /// Calls `visit(ctx, entry)` for every live file at any depth, in one
     /// pass under the lock (so `visit` must not call the folder); the entry
     /// is borrowed for the call. Returns the change generation of the

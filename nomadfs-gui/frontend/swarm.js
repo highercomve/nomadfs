@@ -127,7 +127,8 @@ function swarmRow(it, files) {
     { icon: "edit", label: `Rename ${it.name}`, run: () => swarmRenamePrompt(it) },
     { icon: "trash", label: `Delete ${it.name}`, run: () => swarmDeleteConfirm(it) },
   ];
-  if (!it.dir) actions.unshift({ icon: "download", label: "Download", run: (btn) => swarmDownload(it, btn) });
+  if (it.dir) actions.unshift({ icon: "download", label: "Download folder", run: () => swarmDownloadFolder(it) });
+  else actions.unshift({ icon: "download", label: "Download", run: (btn) => swarmDownload(it, btn) });
   if (!it.dir && it.cid) actions.unshift({ icon: "info", label: `Details of ${it.name}`, run: () => openDetails(it.name, { cid: it.cid, author_id: it.author_id }) });
   const li = row({
     // While selecting, a tap picks the row: no menu, nothing opens.
@@ -264,8 +265,25 @@ async function swarmDeleteSelected() {
   loadSwarm();
 }
 
-/** A swarm item's menu: a file's actions, then the edits (a folder has only
- *  those). In the list (`select`) it also starts a selection with the item. */
+async function swarmDownloadSelected() {
+  if (swarmSelBusy || !swarmSel.size) return;
+  const items = swarmSel.values();
+  swarmSel.leave();
+  const list = [...items].filter((it) => it.dir || it.cid);
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i];
+    const result = it.dir ? await swarmDownloadFolder(it) : await swarmDownload(it);
+    if (result === "busy") {
+      // A few folders copy at once; the rest would only fail the same way.
+      const left = list.length - i;
+      snack(`${left} not started: wait for a running download to finish, then download ${left === 1 ? "it" : "them"} again`, 7000);
+      return;
+    }
+  }
+}
+
+/** A swarm item's menu: download/file actions, then the edits. In the list
+ *  (`select`) it also starts a selection with the item. */
 function swarmMenu(it, select = false) {
   const menu = swarmItemMenu(it);
   return select ? [{ icon: "check", label: "Select", run: () => swarmSel.toggle(it.path, it) }, "-", ...menu] : menu;
@@ -277,11 +295,16 @@ function swarmItemMenu(it) {
     { icon: "move", label: "Move to…", run: () => swarmMovePrompt(it), changes: true },
     { icon: "trash", label: "Delete", run: () => swarmDeleteConfirm(it), danger: true, changes: true },
   ];
-  return it.dir || !it.cid ? edits : [...fileMenu(swarmSource, it, { cid: it.cid, author_id: it.author_id }), "-", ...edits];
+  if (it.dir) return [{ icon: "download", label: "Download folder", run: () => swarmDownloadFolder(it) }, "-", ...edits];
+  return !it.cid ? edits : [...fileMenu(swarmSource, it, { cid: it.cid, author_id: it.author_id }), "-", ...edits];
 }
 
 function swarmDownload(it) {
   return startDownload("swarm_download", { cid: it.cid, author_id: it.author_id, name: it.name, size: it.size });
+}
+
+function swarmDownloadFolder(it) {
+  return startDownload("swarm_download_folder", { dir: it.path, name: it.name });
 }
 
 async function swarmRenamePrompt(it) {
@@ -343,6 +366,7 @@ export function installSwarm() {
   swarmBar = selectionBar({
     label: "Selected items",
     onAll: swarmSelectAll,
+    onDownload: swarmDownloadSelected,
     onDelete: swarmDeleteSelected,
     onCancel: () => swarmSel.leave(),
     // One selected: its own actions (Rename, Move, Details...), which on a

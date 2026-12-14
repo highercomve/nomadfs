@@ -8,7 +8,7 @@ import { FileTable } from "./file-table.js";
 import { syncBack, registerUp } from "./back.js";
 import { isRunning, devices, setDevices, deviceTitle, deviceBadge } from "./state.js";
 import { fileMenu } from "./file-actions.js";
-import { startDownload, downloadFile } from "./downloads.js";
+import { downloadFile, downloadFolder } from "./downloads.js";
 import { openPreview, closePreview } from "./preview.js";
 import { openDetails, openDeviceInfo } from "./about.js";
 
@@ -169,6 +169,8 @@ function browseRow(e, files) {
     // A share's first scan lists folders it hasn't reached yet: empty,
     // without a date.
     const pending = !e.mtime && !e.size;
+    const canDownload = !pending && !!e.cid;
+    const fetchFolder = () => downloadFolder(device, e);
     return row({
       icon: "folder",
       iconClass: "folder",
@@ -180,6 +182,8 @@ function browseRow(e, files) {
         date: pending ? "" : formatDate(e.mtime),
       },
       onClick: () => { path.push({ name: e.name, cid: e.cid, pending }); showLocation(); },
+      menu: canDownload ? [{ icon: "download", label: "Download folder", run: fetchFolder }] : null,
+      actions: canDownload ? [{ icon: "download", label: "Download folder", run: fetchFolder }] : [],
     });
   }
   const fetchIt = () => downloadFile(device, e);

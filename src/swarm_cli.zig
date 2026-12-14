@@ -6,6 +6,7 @@
 //!     nomadfs swarm status
 //!     nomadfs swarm ls [dir]
 //!     nomadfs swarm get <path>                   the file on stdout
+//!     nomadfs swarm get <dir> --to <dest>        save the folder to disk
 //!     nomadfs swarm put <path> [file]            from the file, or stdin
 //!         --if-match <etag>   only over that version (what `ls` shows)
 //!         --create            only where nothing is yet
@@ -89,10 +90,23 @@ pub fn request(arena: std.mem.Allocator, ep: Endpoint, method: []const u8, path:
 /// `request` with a query: `query` is what follows the `?`, its values
 /// already encoded (`writeEncoded`); "" for none.
 pub fn send(arena: std.mem.Allocator, ep: Endpoint, method: []const u8, path: []const u8, query: []const u8, headers: []const [2][]const u8, body: []const u8) !Response {
+    return sendWithTimeout(arena, ep, method, path, query, headers, body, 120_000);
+}
+
+fn sendWithTimeout(
+    arena: std.mem.Allocator,
+    ep: Endpoint,
+    method: []const u8,
+    path: []const u8,
+    query: []const u8,
+    headers: []const [2][]const u8,
+    body: []const u8,
+    timeout_ms: u32,
+) !Response {
     const addr = try std.Io.net.IpAddress.parse("127.0.0.1", ep.port);
     const stream = compat.tcpConnectToAddress(.{ .ip = addr }) catch return error.NodeNotRunning;
     defer stream.close();
-    stream.setTimeout(120_000) catch {};
+    stream.setTimeout(timeout_ms) catch {};
 
     var head: std.Io.Writer.Allocating = .init(arena);
     const w = &head.writer;
@@ -151,6 +165,7 @@ fn parseResponse(raw: []const u8) !Response {
 /// `nomadfs swarm <args>`; the exit code.
 pub fn run(io: std.Io, arena: std.mem.Allocator, args: []const []const u8, key_path: ?[]const u8) !u8 {
     if (args.len == 0) return usage();
+    const get = if (std.mem.eql(u8, args[0], "get")) parseGet(args[1..]) catch return usage() else null;
     const ep = findEndpoint(arena, io, key_path) catch |err| return fail(err);
     const cmd = args[0];
     const eql = std.mem.eql;
@@ -172,7 +187,8 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, args: []const []const u8, key_p
         const r = request(arena, ep, "GET", try std.fmt.allocPrint(arena, "thumb/{s}", .{path}), &.{}, "") catch |err| return fail(err);
         return printBody(io, r, false);
     }
-    if (eql(u8, cmd, "get")) {
+    if (get) |args_get| {
+        if (args_get.to) |to| return getFolder(io, arena, ep, args_get.path, to);
         const r = request(arena, ep, "GET", files, &.{}, "") catch |err| return fail(err);
         return printBody(io, r, false);
     }
@@ -197,6 +213,42 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, args: []const []const u8, key_p
         return 0;
     }
     return usage();
+}
+
+const GetArgs = struct { path: []const u8, to: ?[]const u8 = null };
+
+fn parseGet(args: []const []const u8) !GetArgs {
+    if (args.len == 1 and args[0].len > 0 and !std.mem.eql(u8, args[0], "--to")) return .{ .path = args[0] };
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--to") and args[2].len > 0) {
+        return .{ .path = args[0], .to = args[2] };
+    }
+    return error.InvalidArgument;
+}
+
+fn getFolder(io: std.Io, arena: std.mem.Allocator, ep: Endpoint, dir: []const u8, to: []const u8) !u8 {
+    const absolute = if (std.fs.path.isAbsolute(to)) to else blk: {
+        const cwd = try std.process.currentPathAlloc(io, arena);
+        break :blk try std.fs.path.join(arena, &.{ cwd, to });
+    };
+    const body = try std.json.Stringify.valueAlloc(arena, swarm_api.SaveRequest{ .dir = dir, .to = absolute }, .{});
+    // The server has a thread for this connection and only sends a summary
+    // when the copy finishes. Each underlying remote fetch has its own bound.
+    const r = sendWithTimeout(arena, ep, "POST", "save", "", &.{.{ "Content-Type", "application/json" }}, body, 0) catch |err| return fail(err);
+    if (r.code >= 300) return printBody(io, r, false);
+    const summary = std.json.parseFromSliceLeaky(swarm_api.SaveSummary, arena, r.body, .{}) catch return fail(error.BadResponse);
+    const code = printBody(io, r, true);
+    if (summary.failed == 0) return code;
+    if (summary.first_error) |err| std.debug.print("nomadfs swarm: first failure: {s}\n", .{err});
+    return 1;
+}
+
+test parseGet {
+    try std.testing.expectEqualStrings("a/b", (try parseGet(&.{"a/b"})).path);
+    try std.testing.expectEqual(@as(?[]const u8, null), (try parseGet(&.{"a/b"})).to);
+    try std.testing.expectEqualStrings("out", (try parseGet(&.{ "a/b", "--to", "out" })).to.?);
+    try std.testing.expectEqualStrings("", (try parseGet(&.{ "", "--to", "/tmp/out" })).path);
+    try std.testing.expectError(error.InvalidArgument, parseGet(&.{ "a", "--to" }));
+    try std.testing.expectError(error.InvalidArgument, parseGet(&.{ "a", "--to", "" }));
 }
 
 /// What `photos` reads of a page (the API's JSON, swarm_api.zig).
@@ -299,9 +351,24 @@ fn printBody(io: std.Io, r: Response, newline: bool) u8 {
 
 fn explain(r: Response) []const u8 {
     const err = r.err orelse "";
+    const folder_errors = .{
+        .{ "Busy", "another folder save is running" },
+        .{ "FolderTooLarge", "the folder exceeds the download limit" },
+        .{ "FolderTooDeep", "the folder has too many levels" },
+        .{ "Canceled", "the folder save was canceled" },
+        .{ "StorageDisabled", "storage is disabled on the node" },
+        .{ "InvalidName", "a path contains an invalid name" },
+        .{ "NotADirectory", "the source is a file" },
+        .{ "NotDir", "a destination path component is a file" },
+        .{ "CleanupFailed", "the copy failed and its partial output couldn't be removed (the node's log says why): check the destination before trying again; it may have been moved or replaced" },
+    };
+    inline for (folder_errors) |entry| {
+        if (std.mem.eql(u8, err, entry[0])) return entry[1];
+    }
     return switch (r.code) {
+        507 => "the destination has insufficient space",
         404 => if (std.mem.eql(u8, err, "NoThumbnail")) "no thumbnail can be made of this file (a format NomadFS doesn't decode, or a damaged picture)" else "not found",
-        409 => "the folder changed while it was listed: run it again",
+        409 => if (std.mem.eql(u8, err, "PathAlreadyExists")) "the destination already exists" else "the folder changed while it was listed: run it again",
         412 => "the file changed (or exists) since that version",
         413 => "too large (8 MiB at most)",
         503 => if (std.mem.eql(u8, err, "NotSynced"))
@@ -331,6 +398,7 @@ fn usage() u8 {
         \\  nomadfs swarm status
         \\  nomadfs swarm ls [dir]
         \\  nomadfs swarm get <path>
+        \\  nomadfs swarm get <dir> --to <dest>
         \\  nomadfs swarm put <path> [file] [--if-match <etag> | --create]
         \\  nomadfs swarm rm <path> [--if-match <etag>]
         \\  nomadfs swarm photos [--folder <dir>] [--limit <n>] [--videos | --photos]
@@ -374,4 +442,11 @@ test parseResponse {
     try std.testing.expectEqualStrings("body", r.body);
     try std.testing.expectError(error.TruncatedResponse, parseResponse("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nbody"));
     try std.testing.expectEqualStrings("body", (try parseResponse("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody")).body);
+}
+
+test "explain reports folder-specific API failures" {
+    const testing = std.testing;
+    try testing.expectEqualStrings("another folder save is running", explain(.{ .code = 409, .err = "Busy" }));
+    try testing.expectEqualStrings("the folder has too many levels", explain(.{ .code = 413, .err = "FolderTooDeep" }));
+    try testing.expectEqualStrings("storage is disabled on the node", explain(.{ .code = 503, .err = "StorageDisabled" }));
 }

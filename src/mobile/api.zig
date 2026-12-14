@@ -7,8 +7,8 @@
 //!   way in (freewheeling with `nomadfs_free` on the way out);
 //! - the handle returned by `nomadfs_node_new` must be released exactly once
 //!   with `nomadfs_node_free`; `nomadfs_free` releases returned strings;
-//! - calls on one handle are serialized internally, so it is safe to call
-//!   from different threads, but each call blocks the others;
+//! - calls on one handle are thread-safe. Folder transfers can run alongside
+//!   other calls and can be canceled from another thread;
 //! - `nomadfs_node_free` waits for calls already in progress; callers must
 //!   not reuse a freed handle (its address may be reused by a new node);
 //! - config paths, file paths and CID strings follow the CLI semantics.
@@ -28,13 +28,28 @@ const storage_disabled: c_int = 2;
 const unavailable: c_int = 3;
 const file_too_large: c_int = 4;
 const not_found: c_int = 5;
+const canceled: c_int = 6;
+const already_exists: c_int = 7;
+const folder_too_large: c_int = 8;
 const internal_error: c_int = 9;
+const no_space: c_int = 10;
+const permission_denied: c_int = 11;
+const invalid_data: c_int = 12;
+const out_of_memory: c_int = 13;
 const max_file_bytes: u64 = 4 * 1024 * 1024 * 1024;
 
 fn mapError(err: anyerror) c_int {
     return switch (err) {
         error.StorageDisabled => storage_disabled,
         error.FileTooLarge => file_too_large,
+        error.FolderTooLarge, error.FolderTooDeep => folder_too_large,
+        error.Canceled => canceled,
+        error.PathAlreadyExists => already_exists,
+        error.NotADirectory => invalid_argument,
+        error.InvalidName, error.UnsupportedName, error.InvalidManifest => invalid_data,
+        error.NoSpaceLeft, error.DiskQuota => no_space,
+        error.AccessDenied, error.PermissionDenied => permission_denied,
+        error.NotSynced,
         error.NoProvider,
         error.ProviderUnreachable,
         error.ConnectionRefused,
@@ -79,6 +94,9 @@ pub const NodeHandle = struct {
     running: *std.atomic.Value(bool),
     started: bool = false,
     stopped: bool = false,
+    folders_mutex: sync.Mutex = .{},
+    folders: std.DoublyLinkedList = .{},
+    folders_closed: bool = false,
     refs: usize = 0,
     next: ?*NodeHandle = null,
 };
@@ -126,6 +144,7 @@ fn retireHandle(node: ?*NodeHandle) ?*NodeHandle {
     while (link.*) |self| : (link = &self.next) {
         if (self != requested) continue;
         link.* = self.next;
+        cancelFolderCalls(self, true);
         while (self.refs != 0) handles_cond.wait(&handles_mutex);
         return self;
     }
@@ -256,6 +275,7 @@ pub export fn nomadfs_node_stop(node: ?*NodeHandle) c_int {
     defer releaseHandle(self);
     self.mutex.lock();
     defer self.mutex.unlock();
+    cancelFolderCalls(self, true);
     self.running.store(false, .release);
     self.node.stopListener();
     self.stopped = true;
@@ -309,6 +329,161 @@ pub export fn nomadfs_get_file(node: ?*NodeHandle, cid: ?[*:0]const u8, out_path
         return mapError(err);
     };
     return nomadfs_ok;
+}
+
+const NomadCancel = std.atomic.Value(bool);
+
+pub export fn nomadfs_cancel_new() ?*NomadCancel {
+    const token = allocator.create(NomadCancel) catch return null;
+    token.* = .init(false);
+    return token;
+}
+
+pub export fn nomadfs_cancel_set(token: ?*NomadCancel) void {
+    if (token) |flag| flag.store(true, .release);
+}
+
+pub export fn nomadfs_cancel_free(token: ?*NomadCancel) void {
+    if (token) |flag| allocator.destroy(flag);
+}
+
+const FolderProgressFn = *const fn (?*anyopaque, u32, u32, u64, u64) callconv(.c) void;
+
+const FolderCall = struct {
+    link: std.DoublyLinkedList.Node = .{},
+    cancel: *NomadCancel,
+    progress: ?FolderProgressFn,
+    ctx: ?*anyopaque,
+    files_total: u32 = 0,
+    bytes_total: u64 = 0,
+    cleanup_failed: bool = false,
+
+    fn created(ctx: ?*anyopaque, _: u64) void {
+        report(ctx, 0, 0);
+    }
+
+    fn report(ctx: ?*anyopaque, files_done: u32, bytes_done: u64) void {
+        const self: *FolderCall = @ptrCast(@alignCast(ctx.?));
+        if (self.progress) |callback| callback(self.ctx, files_done, self.files_total, bytes_done, self.bytes_total);
+    }
+
+    fn cleanupFailed(ctx: ?*anyopaque) void {
+        const self: *FolderCall = @ptrCast(@alignCast(ctx.?));
+        self.cleanup_failed = true;
+    }
+};
+
+pub export fn nomadfs_get_swarm_folder(node: ?*NodeHandle, dir: ?[*:0]const u8, out_dir: ?[*:0]const u8, token: ?*NomadCancel, progress: ?FolderProgressFn, ctx: ?*anyopaque, out_summary_json: ?*?[*:0]u8) c_int {
+    const summary = out_summary_json orelse return invalid_argument;
+    summary.* = null;
+    if (token) |flag| if (flag.load(.acquire)) return canceled;
+    const source = spanSlice(dir) orelse return invalid_argument;
+    return getFolder(node, .{ .swarm = source }, out_dir, token, progress, ctx, summary);
+}
+
+pub export fn nomadfs_get_share_folder(node: ?*NodeHandle, peer_hex: ?[*:0]const u8, dir_cid_hex: ?[*:0]const u8, out_dir: ?[*:0]const u8, token: ?*NomadCancel, progress: ?FolderProgressFn, ctx: ?*anyopaque, out_summary_json: ?*?[*:0]u8) c_int {
+    const summary = out_summary_json orelse return invalid_argument;
+    summary.* = null;
+    if (token) |flag| if (flag.load(.acquire)) return canceled;
+    const peer = parseCid(spanSlice(peer_hex) orelse return invalid_argument) catch return invalid_argument;
+    const cid = parseCid(spanSlice(dir_cid_hex) orelse return invalid_argument) catch return invalid_argument;
+    return getFolder(node, .{ .share = .{ .peer = .{ .bytes = peer }, .cid = cid } }, out_dir, token, progress, ctx, summary);
+}
+
+pub export fn nomadfs_cancel_folders(node: ?*NodeHandle) c_int {
+    const self = acquireHandle(node) orelse return invalid_argument;
+    defer releaseHandle(self);
+    cancelFolderCalls(self, false);
+    return nomadfs_ok;
+}
+
+fn cancelFolderCalls(self: *NodeHandle, close: bool) void {
+    self.folders_mutex.lock();
+    defer self.folders_mutex.unlock();
+    if (close) self.folders_closed = true;
+    var link = self.folders.first;
+    while (link) |entry| : (link = entry.next) {
+        const call: *FolderCall = @fieldParentPtr("link", entry);
+        call.cancel.store(true, .release);
+    }
+}
+
+fn getFolder(node: ?*NodeHandle, source: nomadfs.Node.FolderSource, out_dir: ?[*:0]const u8, token: ?*NomadCancel, progress: ?FolderProgressFn, ctx: ?*anyopaque, summary: *?[*:0]u8) c_int {
+    const dest = spanSlice(out_dir) orelse return invalid_argument;
+    if (!nomadfs.fs.folder_download.validName(std.fs.path.basename(dest))) return invalid_argument;
+    const self = acquireHandle(node) orelse return invalid_argument;
+    defer releaseHandle(self);
+
+    // The registry pin protects the node lifetime. Folder services synchronize
+    // their own state. Use a separate lock only to register the cancel flag.
+    var local_cancel: NomadCancel = .init(false);
+    var call: FolderCall = .{ .cancel = token orelse &local_cancel, .progress = progress, .ctx = ctx };
+    self.folders_mutex.lock();
+    if (self.folders_closed) {
+        self.folders_mutex.unlock();
+        return canceled;
+    }
+    self.folders.append(&call.link);
+    self.folders_mutex.unlock();
+    defer {
+        self.folders_mutex.lock();
+        self.folders.remove(&call.link);
+        self.folders_mutex.unlock();
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const result = copyFolder(&self.node, scratch, source, dest, &call) catch |err| {
+        summary.* = folderSummary(scratch, .{ .first_error = err }, call.cleanup_failed) catch null;
+        return mapError(err);
+    };
+    defer result.deinit(allocator);
+    summary.* = folderSummary(scratch, result, call.cleanup_failed) catch return out_of_memory;
+    return nomadfs_ok;
+}
+
+fn copyFolder(node: *nomadfs.Node, scratch: std.mem.Allocator, source: nomadfs.Node.FolderSource, dest: []const u8, call: *FolderCall) !nomadfs.Node.FolderResult {
+    const plan = try node.planFolderCancelable(scratch, source, call.cancel);
+    call.files_total = @intCast(plan.files.len);
+    call.bytes_total = plan.total_bytes;
+    return node.saveFolder(allocator, plan, dest, .{
+        .ctx = call,
+        .on_created = if (call.progress != null) FolderCall.created else null,
+        .on_progress = if (call.progress != null) FolderCall.report else null,
+        .on_cleanup_failed = FolderCall.cleanupFailed,
+        .cancel = call.cancel,
+    });
+}
+
+fn folderSummary(scratch: std.mem.Allocator, result: nomadfs.Node.FolderResult, cleanup_failed: bool) ![:0]u8 {
+    const paths = try scratch.alloc([]const u8, result.failed_paths.len);
+    for (result.failed_paths, paths) |path, *out| {
+        // The filesystem can carry non-UTF-8 names. Keep JSON paths strings.
+        out.* = path;
+        if (!std.unicode.utf8ValidateSlice(path)) out.* = try escapedFolderPath(scratch, path);
+    }
+    const json = try std.json.Stringify.valueAlloc(scratch, .{
+        .files = result.files_saved,
+        .bytes = result.bytes,
+        .failed = result.failed,
+        .failed_paths = paths,
+        .first_error = if (result.first_error) |err| @errorName(err) else null,
+        .cleanup_failed = cleanup_failed,
+    }, .{});
+    return allocator.dupeZ(u8, json);
+}
+
+fn escapedFolderPath(scratch: std.mem.Allocator, path: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(scratch);
+    for (path) |byte| {
+        if (std.ascii.isAscii(byte)) {
+            try out.writer.writeByte(byte);
+        } else {
+            try out.writer.print("\\x{x:0>2}", .{byte});
+        }
+    }
+    return out.written();
 }
 
 /// Writes the node's own device ID as a 64 hex-character string into `out`
@@ -618,6 +793,190 @@ test "mobile: the photos timeline as JSON, and a stale page" {
     try testing.expect(nomadfs_photos_index_json(null, null) == null);
 }
 
+test "mobile: folder calls validate arguments and clear the summary output" {
+    var sentinel: [1:0]u8 = .{'x'};
+    var summary: ?[*:0]u8 = &sentinel;
+    try testing.expectEqual(invalid_argument, nomadfs_get_swarm_folder(null, "", "out", null, null, null, &summary));
+    try testing.expect(summary == null);
+    try testing.expectEqual(invalid_argument, nomadfs_get_swarm_folder(null, "", "out", null, null, null, null));
+    try testing.expectEqual(invalid_argument, nomadfs_get_share_folder(null, "00", "a" ** 64, "out", null, null, null, &summary));
+    try testing.expectEqual(invalid_argument, nomadfs_get_share_folder(null, "a" ** 64, "z" ** 64, "out", null, null, null, &summary));
+    try testing.expectEqual(invalid_argument, nomadfs_cancel_folders(null));
+}
+
+test "mobile: swarm folder copy, progress, and cancellation of overlapping transfers" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = "test_mobile_folders";
+    const config = dir ++ "/nomadfs.conf";
+    const output = dir ++ "/copy";
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dir) catch {};
+    defer cwd.deleteTree(io, dir) catch {};
+    try cwd.createDirPath(io, dir);
+    try writeConfig(config, "folders", 13206, dir ++ "/data", dir);
+    const handle = nomadfs_node_new(config) orelse return error.NodeNotCreated;
+    defer nomadfs_node_free(handle);
+    _ = try handle.node.swarm.?.putBytes("Trip/notes/week.txt", "hello", null);
+    try handle.node.swarm.?.makeDir("Trip", "empty");
+
+    const Callbacks = struct {
+        handle: *NodeHandle,
+        inner_status: ?c_int = null,
+        cancel_status: ?c_int = null,
+        new_status: ?c_int = null,
+        new_summary: ?[*:0]u8 = null,
+        files_total: u32 = 0,
+        bytes_total: u64 = 0,
+
+        fn outer(ctx: ?*anyopaque, _: u32, files_total: u32, _: u64, bytes_total: u64) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.files_total = files_total;
+            self.bytes_total = bytes_total;
+            if (self.inner_status != null) return;
+            var summary: ?[*:0]u8 = null;
+            self.inner_status = nomadfs_get_swarm_folder(self.handle, "Trip", dir ++ "/inner", null, inner, self, &summary);
+            nomadfs_free(summary);
+            self.new_status = nomadfs_get_swarm_folder(self.handle, "Trip", output, null, null, null, &self.new_summary);
+        }
+
+        fn inner(ctx: ?*anyopaque, _: u32, _: u32, _: u64, _: u64) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.cancel_status = nomadfs_cancel_folders(self.handle);
+        }
+    };
+
+    var callbacks: Callbacks = .{ .handle = handle };
+    var summary: ?[*:0]u8 = null;
+    const status = nomadfs_get_swarm_folder(handle, "Trip", dir ++ "/outer", null, Callbacks.outer, &callbacks, &summary);
+    defer nomadfs_free(summary);
+    defer nomadfs_free(callbacks.new_summary);
+    try testing.expectEqual(canceled, status);
+    try testing.expectEqualStrings(
+        "{\"files\":0,\"bytes\":0,\"failed\":0,\"failed_paths\":[],\"first_error\":\"Canceled\",\"cleanup_failed\":false}",
+        std.mem.span(summary orelse return error.NoSummary),
+    );
+    try testing.expectEqual(@as(?c_int, nomadfs_ok), callbacks.cancel_status);
+    try testing.expectEqual(@as(?c_int, canceled), callbacks.inner_status);
+    try testing.expectEqual(@as(?c_int, nomadfs_ok), callbacks.new_status);
+    try testing.expectEqualStrings(
+        "{\"files\":1,\"bytes\":5,\"failed\":0,\"failed_paths\":[],\"first_error\":null,\"cleanup_failed\":false}",
+        std.mem.span(callbacks.new_summary orelse return error.NoSummary),
+    );
+    try testing.expectEqual(@as(u32, 1), callbacks.files_total);
+    try testing.expectEqual(@as(u64, 5), callbacks.bytes_total);
+    try testing.expectError(error.FileNotFound, cwd.statFile(io, dir ++ "/outer", .{}));
+    try testing.expectError(error.FileNotFound, cwd.statFile(io, dir ++ "/inner", .{}));
+    try testing.expectEqual(.directory, (try cwd.statFile(io, output ++ "/empty", .{})).kind);
+    const contents = try cwd.readFileAlloc(io, output ++ "/notes/week.txt", testing.allocator, .limited(32));
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("hello", contents);
+
+    var existing_summary: ?[*:0]u8 = null;
+    try testing.expectEqual(already_exists, nomadfs_get_swarm_folder(handle, "Trip", output, null, null, null, &existing_summary));
+    defer nomadfs_free(existing_summary);
+}
+
+test "mobile: a cancel token set before either folder call takes effect" {
+    const token = nomadfs_cancel_new() orelse return error.OutOfMemory;
+    defer nomadfs_cancel_free(token);
+    nomadfs_cancel_set(token);
+
+    var summary: ?[*:0]u8 = null;
+    try testing.expectEqual(canceled, nomadfs_get_swarm_folder(null, "", "out", token, null, null, &summary));
+    try testing.expect(summary == null);
+    try testing.expectEqual(canceled, nomadfs_get_share_folder(null, "a" ** 64, "b" ** 64, "out", token, null, null, &summary));
+    try testing.expect(summary == null);
+}
+
+test "mobile: a second thread can cancel or free during a folder copy" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = "test_mobile_folder_threads";
+    const config = dir ++ "/nomadfs.conf";
+    const output = dir ++ "/copy";
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dir) catch {};
+    defer cwd.deleteTree(io, dir) catch {};
+    try cwd.createDirPath(io, dir);
+    try writeConfig(config, "folder-threads", 13207, dir ++ "/data", dir);
+
+    const Copy = struct {
+        node: *NodeHandle,
+        token: *NomadCancel,
+        entered: NomadCancel = .init(false),
+        saw_cancel: bool = false,
+        status: c_int = internal_error,
+
+        fn waitFor(flag: *NomadCancel) bool {
+            for (0..2000) |_| {
+                if (flag.load(.acquire)) return true;
+                sync.sleep(std.time.ns_per_ms);
+            }
+            return false;
+        }
+
+        fn progress(ctx: ?*anyopaque, _: u32, _: u32, _: u64, _: u64) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.entered.swap(true, .acq_rel)) return;
+            // Bound the wait so cancel-after-wait regressions fail instead of hanging.
+            self.saw_cancel = waitFor(self.token);
+            if (!self.saw_cancel) nomadfs_cancel_set(self.token);
+        }
+
+        fn run(self: *@This()) void {
+            var summary: ?[*:0]u8 = null;
+            defer nomadfs_free(summary);
+            self.status = nomadfs_get_swarm_folder(self.node, "Trip", output, self.token, progress, self, &summary);
+        }
+    };
+
+    for ([_]enum { token, stop, free }{ .token, .stop, .free }) |action| {
+        const node = nomadfs_node_new(config) orelse return error.NodeNotCreated;
+        var retired = false;
+        defer if (!retired) nomadfs_node_free(node);
+        if (action == .token) _ = try node.node.swarm.?.putBytes("Trip/notes.txt", "hello", null);
+        const token = nomadfs_cancel_new() orelse return error.OutOfMemory;
+        defer nomadfs_cancel_free(token);
+        var copy: Copy = .{ .node = node, .token = token };
+        const thread = try std.Thread.spawn(.{}, Copy.run, .{&copy});
+        const entered = Copy.waitFor(&copy.entered);
+        const stop_status = switch (action) {
+            .token => blk: {
+                nomadfs_cancel_set(token);
+                break :blk nomadfs_ok;
+            },
+            .stop => nomadfs_node_stop(node),
+            .free => blk: {
+                nomadfs_node_free(node);
+                retired = true;
+                break :blk nomadfs_ok;
+            },
+        };
+        thread.join();
+        try testing.expect(entered);
+        try testing.expectEqual(nomadfs_ok, stop_status);
+        try testing.expect(copy.saw_cancel);
+        try testing.expectEqual(canceled, copy.status);
+        try testing.expectError(error.FileNotFound, cwd.statFile(io, output, .{}));
+    }
+}
+
+test "mobile: folder errors retain actionable status codes" {
+    const cases = .{
+        .{ error.NoSpaceLeft, no_space },
+        .{ error.DiskQuota, no_space },
+        .{ error.AccessDenied, permission_denied },
+        .{ error.PermissionDenied, permission_denied },
+        .{ error.InvalidName, invalid_data },
+        .{ error.UnsupportedName, invalid_data },
+        .{ error.InvalidManifest, invalid_data },
+        .{ error.NotADirectory, invalid_argument },
+        .{ error.Canceled, canceled },
+        .{ error.PathAlreadyExists, already_exists },
+        .{ error.Unexpected, internal_error },
+    };
+    inline for (cases) |pair| try testing.expectEqual(pair[1], mapError(pair[0]));
+}
+
 test "mobile: a thumbnail written to a file, none for a format no decoder reads" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = "test_mobile_thumbs";
@@ -677,6 +1036,9 @@ test "mobile: retiring a handle waits for pinned calls and rejects new calls" {
     var self: NodeHandle = undefined;
     self.refs = 0;
     self.next = null;
+    self.folders_mutex = .{};
+    self.folders = .{};
+    self.folders_closed = false;
     registerHandle(&self);
     const pinned = acquireHandle(&self).?;
     var finished = std.atomic.Value(bool).init(false);

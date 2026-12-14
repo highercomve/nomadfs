@@ -130,6 +130,11 @@ pub fn isValidName(name: []const u8) bool {
 /// Parses and fully validates an encoded block. Input may come from the
 /// network: truncation, trailing bytes and oversized names are rejected.
 pub fn decode(bytes: []const u8) Error!View {
+    return decodeWithNameErrors(bytes) catch return error.InvalidBlock;
+}
+
+/// Like decode, with a separate error for invalid directory entry names.
+pub fn decodeWithNameErrors(bytes: []const u8) (Error || error{InvalidName})!View {
     if (bytes.len == 0) return error.InvalidBlock;
     const tag = std.enums.fromInt(Tag, bytes[0]) orelse return error.InvalidBlock;
     const body = bytes[1..];
@@ -167,7 +172,7 @@ pub fn decode(bytes: []const u8) Error!View {
                 const name_len = std.mem.readInt(u16, at[entry_header_len - 2 ..][0..2], .big);
                 if (entries.len - pos - entry_header_len < name_len) return error.InvalidBlock;
                 const name = at[entry_header_len..][0..name_len];
-                if (!isValidName(name)) return error.InvalidBlock;
+                if (!isValidName(name)) return error.InvalidName;
                 if (prev) |p| {
                     if (std.mem.order(u8, p, name) != .lt) return error.InvalidBlock;
                 }

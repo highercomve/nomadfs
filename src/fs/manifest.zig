@@ -283,11 +283,27 @@ pub const Manifest = struct {
     /// entries; the entries are borrowed from the manifest (valid while the
     /// caller holds its lock). Allocated in `arena`.
     pub fn listUnder(self: *Manifest, arena: std.mem.Allocator, dir: []const u8) ![]Entry {
+        return self.collectUnder(arena, dir, false, null);
+    }
+
+    /// A download also needs explicit directories, including empty ones.
+    pub fn downloadEntries(self: *Manifest, arena: std.mem.Allocator, dir: []const u8, limit: usize) ![]Entry {
+        return self.collectUnder(arena, dir, true, limit);
+    }
+
+    fn collectUnder(self: *Manifest, arena: std.mem.Allocator, dir: []const u8, include_dirs: bool, limit: ?usize) ![]Entry {
         var out: std.ArrayList(Entry) = .empty;
+        const exact = if (dir.len != 0) self.get(dir) else null;
+        const explicit_dir = if (exact) |e| !e.deleted and e.kind == .dir else false;
         for (self.entries.values()) |e| {
-            if (e.deleted or e.kind != .file) continue;
-            if (!(std.mem.startsWith(u8, e.path, dir) and e.path.len > dir.len and e.path[dir.len] == '/')) continue;
+            if (e.deleted or (!include_dirs and e.kind != .file)) continue;
+            if (dir.len > 0 and !(std.mem.startsWith(u8, e.path, dir) and e.path.len > dir.len and e.path[dir.len] == '/')) continue;
+            if (limit) |max| if (out.items.len == max) return error.FolderTooLarge;
             try out.append(arena, e);
+        }
+        if (include_dirs and dir.len > 0 and out.items.len == 0 and !explicit_dir) {
+            if (exact) |e| if (!e.deleted) return error.NotADirectory;
+            return error.FileNotFound;
         }
         return out.items;
     }

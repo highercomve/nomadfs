@@ -262,7 +262,7 @@ fn printHelp() void {
         \\  nomadfs --cache | --clear-cache [config_path]
         \\  nomadfs --bench-read <swarm path> [--bench-wait SECONDS] [--bench-cold] [config_path]
         \\  nomadfs --bench-idle SECONDS [config_path]
-        \\  nomadfs swarm status | ls [dir] | get <path> | put <path> [file] | rm <path> | photos
+        \\  nomadfs swarm status | ls [dir] | get <path> | get <dir> --to <dest> | put <path> [file] | rm <path> | photos
         \\                     the swarm folder through the running node, no mount
         \\  nomadfs --upgrade [--check] [--yes]
         \\  nomadfs --version

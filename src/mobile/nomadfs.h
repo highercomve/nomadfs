@@ -6,8 +6,8 @@
  *    string; no Zig panics cross the boundary.
  *  - Strings are NUL-terminated; inputs are caller-owned, returned
  *    strings must be released with `nomadfs_free`.
- *  - Calls on one handle are serialized internally; different handles can
- *    run in parallel.
+ *  - Calls on one handle are thread-safe. Folder transfers can run
+ *    alongside other calls, including cancellation.
  *  - `nomadfs_node_run` spawns its own thread; stop it (or free the node)
  *    before the host unloads the library.
  */
@@ -25,13 +25,20 @@ extern "C" {
 /* Maximum reassembled file size: 4 GiB. */
 #define NOMADFS_MAX_FILE_BYTES 4294967296ULL
 
-#define NOMADFS_OK 0
-#define NOMADFS_INVALID_ARGUMENT 1
-#define NOMADFS_STORAGE_DISABLED 2
-#define NOMADFS_UNAVAILABLE 3
-#define NOMADFS_FILE_TOO_LARGE 4
-#define NOMADFS_NOT_FOUND 5
-#define NOMADFS_INTERNAL_ERROR 9
+#define NOMADFS_OK 0 /* The operation completed. A folder summary can report partial failures. */
+#define NOMADFS_INVALID_ARGUMENT 1 /* An argument or handle is invalid. */
+#define NOMADFS_STORAGE_DISABLED 2 /* The required storage is disabled. */
+#define NOMADFS_UNAVAILABLE 3 /* The service or required data is temporarily unavailable. */
+#define NOMADFS_FILE_TOO_LARGE 4 /* The file exceeds the size limit. */
+#define NOMADFS_NOT_FOUND 5 /* The requested item was not found. */
+#define NOMADFS_CANCELED 6 /* A folder transfer was canceled. */
+#define NOMADFS_ALREADY_EXISTS 7 /* The destination already exists. */
+#define NOMADFS_FOLDER_TOO_LARGE 8 /* The folder exceeds size or depth limits. */
+#define NOMADFS_INTERNAL_ERROR 9 /* An unexpected failure occurred. */
+#define NOMADFS_NO_SPACE 10 /* The disk or storage quota is full. */
+#define NOMADFS_PERMISSION_DENIED 11 /* Access to the path was denied. */
+#define NOMADFS_INVALID_DATA 12 /* The source contains invalid or unsupported data. */
+#define NOMADFS_OUT_OF_MEMORY 13 /* Allocation failed. See the folder summary contract below. */
 
 typedef struct NomadNode NomadNode; /* opaque handle */
 
@@ -41,7 +48,8 @@ const char *nomadfs_version(void);
  * trust stores. Returns NULL on a bad or missing config. */
 NomadNode *nomadfs_node_new(const char *config_path);
 
-/* Waits for in-flight calls, joins threads and releases the config.
+/* Cancels folder transfers before waiting for in-flight calls, then joins
+ * threads and releases the config.
  * Do not reuse the handle after free; its address may be reused. */
 void nomadfs_node_free(NomadNode *node);
 
@@ -50,7 +58,7 @@ void nomadfs_node_free(NomadNode *node);
  * run returns NOMADFS_UNAVAILABLE; create a new node to restart. */
 int nomadfs_node_run(NomadNode *node);
 
-/* Signals the listener to stop and joins its thread. */
+/* Cancels folder transfers, disables new copies and joins the listener. */
 int nomadfs_node_stop(NomadNode *node);
 
 /* Connects to comma-separated tcp://host:port bootstrap peers in a
@@ -69,6 +77,47 @@ char *nomadfs_put_file(NomadNode *node, const char *in_path);
  * the peers closest to the CID. Creates or truncates the output.
  * Rejects malformed CIDs and files larger than NOMADFS_MAX_FILE_BYTES. */
 int nomadfs_get_file(NomadNode *node, const char *cid, const char *out_path);
+
+typedef struct NomadCancel NomadCancel;
+
+/* Returns an unset token, or NULL on allocation failure. */
+NomadCancel *nomadfs_cancel_new(void);
+/* Sets the token permanently. May be called from another thread. */
+void nomadfs_cancel_set(NomadCancel *cancel);
+/* Free only after all calls using the token have returned. */
+void nomadfs_cancel_free(NomadCancel *cancel);
+
+/* Runs synchronously on the calling thread. Progress counts attempted files and may
+ * roll back bytes for a failed file. The callback may call
+ * nomadfs_cancel_folders, but must not free its own node. */
+typedef void (*nomadfs_folder_progress_fn)(void *ctx, uint32_t files_done, uint32_t files_total,
+                                          uint64_t bytes_done, uint64_t bytes_total);
+
+/* Recursively copies a swarm path ("" means root) or a shared directory
+ * (64 hex characters each for peer ID and directory CID). The destination
+ * must not exist and its parent must exist. Blocks for the whole copy.
+ * Call off the UI thread. Pass NULL for no progress or no caller token.
+ * A set token cancels even before registration. Pass one token per copy
+ * for independent cancellation.
+ * out_summary_json is required. Free any returned string with nomadfs_free.
+ * {"files":N,"bytes":N,"failed":N,"failed_paths":[...],
+ *  "first_error":null or "ErrorName","cleanup_failed":false or true}
+ * Partial failures return NOMADFS_OK with failed > 0 and at most 20 paths.
+ * The failed_paths entries are display strings and may contain escapes.
+ * NOMADFS_OUT_OF_MEMORY with a NULL summary means the copy completed
+ * and the destination was left in place, but the summary could not be allocated.
+ * Fatal errors return a status and may also return a summary. If the core
+ * returns a fatal error after creating the destination, it attempts cleanup. */
+int nomadfs_get_swarm_folder(NomadNode *node, const char *dir, const char *out_dir,
+                            NomadCancel *cancel, nomadfs_folder_progress_fn progress,
+                            void *ctx, char **out_summary_json);
+int nomadfs_get_share_folder(NomadNode *node, const char *peer_hex, const char *dir_cid_hex,
+                            const char *out_dir, NomadCancel *cancel, nomadfs_folder_progress_fn progress,
+                            void *ctx, char **out_summary_json);
+
+/* Requests cancellation of all current folder transfers on this handle.
+ * Returns immediately. Later transfers without a set token can still run. */
+int nomadfs_cancel_folders(NomadNode *node);
 
 /* Writes this node's device ID (64 hex characters + NUL) into `out`. */
 int nomadfs_node_device_id(NomadNode *node, unsigned char *out, size_t out_len);

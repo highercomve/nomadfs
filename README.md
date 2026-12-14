@@ -165,6 +165,7 @@ The swarm folder from the command line, through the running node (no mount):
 nomadfs swarm status                      # the swarm folder's state
 nomadfs swarm ls [dir]                    # names, sizes and etags (JSON)
 nomadfs swarm get notes/todo.md           # a file, on stdout
+nomadfs swarm get Trips/2024 --to ~/Trips # a whole folder, with its tree
 nomadfs swarm put notes/todo.md [file]    # from the file, or stdin; prints the new etag
 nomadfs swarm put notes/todo.md --if-match <etag>   # only over that version
 nomadfs swarm put notes/new.md --create   # only where nothing is yet

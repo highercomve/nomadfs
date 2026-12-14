@@ -150,12 +150,18 @@ pub fn build(b: *std.Build) void {
         .use_llvm = true,
     });
     const run_test = b.addRunArtifact(app_test);
-    const test_step = b.step("test", "Run the GUI command tests");
+    const test_step = b.step("test", "Run the GUI command and download tests");
     test_step.dependOn(&run_test.step);
+    const rules_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/download_rules.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(rules_test).step);
 
     // zig build test-frontend: the page's own logic (the Markdown renderer,
     // what the notes list decides), in Node. Needs `node` (22 or newer).
-    const frontend_test = b.addSystemCommand(&.{ "node", "--test", "frontend-test/webdav.test.mjs", "frontend-test/markdown.test.mjs", "frontend-test/notes-model.test.mjs", "frontend-test/app-fixes.test.mjs", "frontend-test/photos-model.test.mjs", "frontend-test/zoom.test.mjs", "frontend-test/thumb-loader.test.mjs", "frontend-test/backup-model.test.mjs", "frontend-test/offsite-model.test.mjs", "frontend-test/selection.test.mjs", "frontend-test/uploads.test.mjs" });
+    const frontend_test = b.addSystemCommand(&.{ "node", "--test", "frontend-test/webdav.test.mjs", "frontend-test/markdown.test.mjs", "frontend-test/notes-model.test.mjs", "frontend-test/app-fixes.test.mjs", "frontend-test/photos-model.test.mjs", "frontend-test/zoom.test.mjs", "frontend-test/thumb-loader.test.mjs", "frontend-test/backup-model.test.mjs", "frontend-test/offsite-model.test.mjs", "frontend-test/selection.test.mjs", "frontend-test/uploads.test.mjs", "frontend-test/downloads-folder.test.mjs" });
     frontend_test.setCwd(b.path("."));
     // Plus the full-entry smoke: imports app.js with fake DOM/Oriel and bootes it.
     const smoke_test = b.addSystemCommand(&.{ "node", "frontend-test/smoke-imports.mjs" });

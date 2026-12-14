@@ -763,28 +763,252 @@ pub const Node = struct {
     };
 
     /// Copies a file to `path`, which must not exist (deleted again if the
-    /// copy fails). Returns its size. `size` is what the listing says: a
-    /// peer's tree describing more (repeated leaves can describe terabytes)
-    /// fails with error.FileTooLarge instead of filling the disk.
+    /// copy fails). The file must match the size from its listing.
     pub fn saveFile(self: *Node, allocator: std.mem.Allocator, source: FileSource, path: []const u8, size: u64, progress: SaveProgress) !u64 {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
-        defer file.close(io);
-        errdefer std.Io.Dir.cwd().deleteFile(io, path) catch {};
-        const chunk = try allocator.alloc(u8, 1024 * 1024);
+        try fs.folder_download.checkCanceled(progress.cancel);
+        const chunk = try allocator.alloc(u8, save_chunk_size);
         defer allocator.free(chunk);
+        return self.saveFileAt(allocator, chunk, source, .cwd(), path, size, progress);
+    }
+
+    const save_chunk_size = 1024 * 1024;
+
+    fn saveFileAt(self: *Node, allocator: std.mem.Allocator, chunk: []u8, source: FileSource, dir: std.Io.Dir, path: []const u8, size: u64, progress: SaveProgress) !u64 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        try fs.folder_download.checkCanceled(progress.cancel);
+        var file = try dir.createFile(io, path, .{ .exclusive = true });
+        errdefer dir.deleteFile(io, path) catch {};
+        defer file.close(io);
         var offset: u64 = 0;
         // Bounded by the file's size: every round reads more of it, or ends.
         while (true) {
             const n = try self.readFile(allocator, source, offset, chunk);
+            try fs.folder_download.checkCanceled(progress.cancel);
             if (n == 0) break;
-            if (offset + n > size) return error.FileTooLarge;
+            if (n > size - offset) return error.FileTooLarge;
             try file.writePositionalAll(io, chunk[0..n], offset);
             offset += n;
             if (progress.on_bytes) |f| f(progress.ctx, offset);
             if (progress.cancel) |c| if (c.load(.acquire)) return error.Canceled;
         }
+        if (offset != size) return error.FileIncomplete;
         return offset;
+    }
+
+    pub const FolderSource = union(enum) {
+        swarm: []const u8,
+        share: struct { peer: net.id.NodeID, cid: [32]u8 },
+    };
+
+    pub const PlannedFile = struct { rel_path: []const u8, source: FileSource, size: u64 };
+    pub const FolderPlan = struct {
+        files: []const PlannedFile,
+        total_bytes: u64,
+        dirs: []const []const u8 = &.{},
+        skipped: []const []const u8 = &.{},
+    };
+
+    /// Lists the subtree in `arena` without fetching its file contents.
+    pub fn planFolder(self: *Node, arena: std.mem.Allocator, source: FolderSource) !FolderPlan {
+        return self.planFolderCancelable(arena, source, null);
+    }
+
+    pub fn planFolderCancelable(self: *Node, arena: std.mem.Allocator, source: FolderSource, cancel: fs.folder_download.Cancel) !FolderPlan {
+        const walk = fs.folder_download;
+        try walk.checkCanceled(cancel);
+        const found = switch (source) {
+            .swarm => |dir| blk: {
+                const swarm = self.swarm orelse return error.StorageDisabled;
+                if (swarm.awaitingFirstSync()) return error.NotSynced;
+                break :blk try walk.walkSwarmCancelable(arena, swarm, dir, cancel);
+            },
+            .share => |share| blk: {
+                if (self.store == null) return error.StorageDisabled;
+                var remote: fs.Remote = .{ .block_manager = self.block_manager, .peer = share.peer };
+                break :blk try walk.walkShareCancelable(arena, remote.loader(), share.cid, cancel);
+            },
+        };
+        const files = try arena.alloc(PlannedFile, found.files.len);
+        var total_bytes: u64 = 0;
+        for (found.files, files) |f, *out| {
+            try walk.checkCanceled(cancel);
+            total_bytes = std.math.add(u64, total_bytes, f.size) catch return error.FolderTooLarge;
+            out.* = .{
+                .rel_path = f.rel_path,
+                .size = f.size,
+                .source = switch (source) {
+                    .swarm => .{ .swarm = .{ .cid = f.cid, .author = f.author.? } },
+                    .share => |share| .{ .share = .{ .cid = f.cid, .peer = share.peer } },
+                },
+            };
+        }
+        return .{ .files = files, .dirs = found.dirs, .skipped = found.skipped, .total_bytes = total_bytes };
+    }
+
+    pub const FolderProgress = struct {
+        ctx: ?*anyopaque = null,
+        /// Called once after opening the new root, before copying any entries.
+        on_created: ?*const fn (ctx: ?*anyopaque, identity: u64) void = null,
+        /// Called if deleting the output after a fatal error fails.
+        on_cleanup_failed: ?*const fn (ctx: ?*anyopaque) void = null,
+        /// Includes attempted files. Bytes of a failed file are rolled back.
+        on_progress: ?*const fn (ctx: ?*anyopaque, files_done: u32, bytes_done: u64) void = null,
+        cancel: fs.folder_download.Cancel = null,
+    };
+
+    pub const FolderResult = struct {
+        files_saved: u32 = 0,
+        files_attempted: u32 = 0,
+        bytes: u64 = 0,
+        /// Failed entries, including directories and skipped names.
+        failed: u32 = 0,
+        failed_paths: [][]const u8 = &.{},
+        first_error: ?anyerror = null,
+
+        fn reportFailure(self: *FolderResult, allocator: std.mem.Allocator, paths: *std.ArrayList([]const u8), path: []const u8, err: anyerror) !void {
+            switch (err) {
+                error.Canceled, error.NoSpaceLeft, error.DiskQuota, error.AccessDenied, error.PermissionDenied, error.OutOfMemory => return err,
+                else => {},
+            }
+            self.failed += 1;
+            if (self.first_error == null) self.first_error = err;
+            if (paths.items.len < 20) {
+                try paths.ensureUnusedCapacity(allocator, 1);
+                paths.appendAssumeCapacity(try allocator.dupe(u8, path));
+            }
+        }
+
+        pub fn deinit(self: FolderResult, allocator: std.mem.Allocator) void {
+            for (self.failed_paths) |path| allocator.free(path);
+            allocator.free(self.failed_paths);
+        }
+    };
+
+    const FolderCopy = struct {
+        progress: FolderProgress,
+        attempted: u32 = 0,
+        bytes: u64 = 0,
+
+        fn onBytes(ctx: ?*anyopaque, done: u64) void {
+            const copy: *FolderCopy = @ptrCast(@alignCast(ctx.?));
+            copy.emit(copy.bytes +| done);
+        }
+
+        fn emit(self: *const FolderCopy, bytes: u64) void {
+            if (self.progress.on_progress) |f| f(self.progress.ctx, self.attempted, bytes);
+        }
+    };
+
+    /// Copies into a new directory. File failures are reported in the result;
+    /// a fatal error attempts to remove the output directory.
+    pub fn saveFolder(self: *Node, allocator: std.mem.Allocator, plan: FolderPlan, dest_dir: []const u8, progress: FolderProgress) !FolderResult {
+        const walk = fs.folder_download;
+        try walk.checkCanceled(progress.cancel);
+        if (plan.files.len > walk.max_files or plan.dirs.len > walk.max_dirs or
+            plan.skipped.len > walk.max_files + walk.max_dirs - plan.files.len - plan.dirs.len) return error.FolderTooLarge;
+        for (plan.dirs) |path| try walk.validatePath(path, true);
+        for (plan.files) |f| try walk.validatePath(f.rel_path, false);
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const leaf = std.fs.path.basename(dest_dir);
+        if (!walk.validName(leaf)) return error.InvalidName;
+        const parent = if (std.fs.path.dirname(dest_dir)) |path| try std.Io.Dir.cwd().openDir(io, path, .{}) else std.Io.Dir.cwd();
+        defer if (std.fs.path.dirname(dest_dir) != null) parent.close(io);
+        try parent.createDir(io, leaf, .default_dir);
+        // Set once the root is open; the rollback deletes only that folder.
+        var root_inode: ?std.Io.File.INode = null;
+        errdefer rollbackFolder(io, parent, leaf, root_inode, progress);
+        const root = try parent.openDir(io, leaf, .{ .follow_symlinks = false });
+        defer root.close(io);
+        root_inode = (try root.stat(io)).inode;
+        if (progress.on_created) |created| created(progress.ctx, @truncate(@as(u128, root_inode.?)));
+
+        var result: FolderResult = .{};
+        var failed: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (failed.items) |path| allocator.free(path);
+            failed.deinit(allocator);
+        }
+        for (plan.skipped) |path| {
+            try walk.checkCanceled(progress.cancel);
+            try result.reportFailure(allocator, &failed, path, error.UnsupportedName);
+        }
+        const chunk: []u8 = if (plan.files.len == 0) &.{} else try allocator.alloc(u8, save_chunk_size);
+        defer allocator.free(chunk);
+        var copy: FolderCopy = .{ .progress = progress };
+        for (plan.files) |f| {
+            try walk.checkCanceled(progress.cancel);
+            const saved = self.savePlannedFile(allocator, chunk, io, root, f, .{
+                .ctx = &copy,
+                .on_bytes = FolderCopy.onBytes,
+                .cancel = progress.cancel,
+            });
+            if (saved) |n| {
+                result.files_saved += 1;
+                result.bytes = std.math.add(u64, result.bytes, n) catch return error.FolderTooLarge;
+            } else |err| {
+                try result.reportFailure(allocator, &failed, f.rel_path, err);
+            }
+            copy.attempted += 1;
+            copy.bytes = result.bytes;
+            copy.emit(result.bytes);
+        }
+
+        for (plan.dirs) |path| {
+            try walk.checkCanceled(progress.cancel);
+            const dir = openFolderPath(io, root, path) catch |err| {
+                try result.reportFailure(allocator, &failed, path, err);
+                continue;
+            };
+            dir.close(io);
+        }
+        try walk.checkCanceled(progress.cancel);
+        result.files_attempted = copy.attempted;
+        result.failed_paths = try failed.toOwnedSlice(allocator);
+        return result;
+    }
+
+    fn savePlannedFile(self: *Node, allocator: std.mem.Allocator, chunk: []u8, io: std.Io, root: std.Io.Dir, file: PlannedFile, progress: SaveProgress) !u64 {
+        const slash = std.mem.lastIndexOfScalar(u8, file.rel_path, '/');
+        const dir = if (slash) |split| try openFolderPath(io, root, file.rel_path[0..split]) else root;
+        defer if (slash != null) dir.close(io);
+        const name = if (slash) |split| file.rel_path[split + 1 ..] else file.rel_path;
+        return self.saveFileAt(allocator, chunk, file.source, dir, name, file.size, progress);
+    }
+
+    /// Deletes a failed saveFolder's output, but only the folder it created:
+    /// if the name now holds something else (moved and replaced while the
+    /// copy ran), both are left and the caller hears the cleanup failed.
+    /// Before the root was opened only an empty folder is removed.
+    fn rollbackFolder(io: std.Io, parent: std.Io.Dir, leaf: []const u8, root_inode: ?std.Io.File.INode, progress: FolderProgress) void {
+        const ok = blk: {
+            const inode = root_inode orelse break :blk if (parent.deleteDir(io, leaf)) true else |_| false;
+            const st = parent.statFile(io, leaf, .{ .follow_symlinks = false }) catch break :blk false;
+            if (st.kind != .directory or st.inode != inode) break :blk false;
+            parent.deleteTree(io, leaf) catch break :blk false;
+            break :blk true;
+        };
+        if (!ok) if (progress.on_cleanup_failed) |failed| failed(progress.ctx);
+    }
+
+    /// The path's names were checked before writing. Open one component at
+    /// a time without following links, and never resolve a peer path from cwd.
+    fn openFolderPath(io: std.Io, root: std.Io.Dir, path: []const u8) !std.Io.Dir {
+        var parts = std.mem.splitScalar(u8, path, '/');
+        var current = root;
+        var owned = false;
+        errdefer if (owned) current.close(io);
+        while (parts.next()) |name| {
+            current.createDir(io, name, .default_dir) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => return err,
+            };
+            const next = try current.openDir(io, name, .{ .follow_symlinks = false });
+            if (owned) current.close(io);
+            current = next;
+            owned = true;
+        }
+        return current;
     }
 
     // ---- Settings applied to the running node (settings.zig saves them) ----
@@ -1019,6 +1243,39 @@ pub const Node = struct {
         return self.reloadBackupTargets();
     }
 
+    fn markCleanupFailed(ctx: ?*anyopaque) void {
+        const flag: *bool = @ptrCast(@alignCast(ctx.?));
+        flag.* = true;
+    }
+
+    fn saveFolderHook(ctx: *anyopaque, arena: std.mem.Allocator, args: swarm_api.SaveRequest, cancel: *const std.atomic.Value(bool)) anyerror!swarm_api.SaveSummary {
+        const self: *Node = @ptrCast(@alignCast(ctx));
+        const plan = try self.planFolderCancelable(arena, .{ .swarm = args.dir }, cancel);
+        var cleanup_failed = false;
+        const result = self.saveFolder(self.allocator, plan, args.to, .{
+            .ctx = &cleanup_failed,
+            .on_cleanup_failed = markCleanupFailed,
+            .cancel = cancel,
+        }) catch |err| {
+            // The caller must know `to` may still hold part of the copy.
+            if (cleanup_failed) {
+                std.debug.print("folder save to {s} failed ({s}) and left partial output\n", .{ args.to, @errorName(err) });
+                return error.CleanupFailed;
+            }
+            return err;
+        };
+        defer result.deinit(self.allocator);
+        const paths = try arena.alloc([]const u8, result.failed_paths.len);
+        for (paths, result.failed_paths) |*out, path| out.* = try arena.dupe(u8, path);
+        return .{
+            .files = result.files_saved,
+            .bytes = result.bytes,
+            .failed = result.failed,
+            .failed_paths = paths,
+            .first_error = if (result.first_error) |err| @errorName(err) else null,
+        };
+    }
+
     /// Binds the listener and returns. The accept and
     /// maintenance threads run on their own. `running` must stay alive until
     /// stopListener() returns: the accept loop polls it.
@@ -1027,6 +1284,7 @@ pub const Node = struct {
         errdefer self.stopWebDavService();
         try self.connection_manager.start();
         try self.connection_manager.listen(cfg, running);
+        if (self.swarm_api) |api| api.setSave(.{ .ctx = self, .saveFn = saveFolderHook });
         if (self.keeper) |k| k.start() catch |err| std.debug.print("keeper: thread not started: {any}\n", .{err});
         // Every node with a target hosts the worker; which targets upload
         // is its policy, from the backup roles (changed while running).
@@ -1875,4 +2133,237 @@ test "trust revocation queues only the pinned transport node" {
     var revoked: [net.discovery.Node.max_revoked_queue]net.id.NodeID = undefined;
     // The identity bytes match no transport ID: only the node is queued.
     try std.testing.expectEqualSlices(net.id.NodeID, &.{net.id.NodeID.fromPublicKey(transport_key)}, revoked[0..dht.takeRevoked(&revoked)]);
+}
+
+test "Node.saveFolder rollback deletes only the folder it created" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Flag = struct {
+        fn set(ctx: ?*anyopaque) void {
+            const flag: *bool = @ptrCast(@alignCast(ctx.?));
+            flag.* = true;
+        }
+    };
+    var failed = false;
+    const progress: Node.FolderProgress = .{ .ctx = &failed, .on_cleanup_failed = Flag.set };
+    // Moved away and replaced while the copy ran: both are kept.
+    try tmp.dir.createDir(testing.io, "out", .default_dir);
+    const created = try tmp.dir.openDir(testing.io, "out", .{});
+    const inode = (try created.stat(testing.io)).inode;
+    created.close(testing.io);
+    try tmp.dir.rename("out", tmp.dir, "moved", testing.io);
+    try tmp.dir.createDir(testing.io, "out", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "out/keep.txt", .data = "mine" });
+    Node.rollbackFolder(testing.io, tmp.dir, "out", inode, progress);
+    try testing.expect(failed);
+    _ = try tmp.dir.statFile(testing.io, "out/keep.txt", .{});
+    // Still the folder it created: deleted, no failure reported.
+    failed = false;
+    const moved = try tmp.dir.openDir(testing.io, "moved", .{});
+    const moved_inode = (try moved.stat(testing.io)).inode;
+    moved.close(testing.io);
+    Node.rollbackFolder(testing.io, tmp.dir, "moved", moved_inode, progress);
+    try testing.expect(!failed);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "moved", .{}));
+}
+
+test "Node.saveFolder copies the local tree, reports a failed file and refuses unsafe output" {
+    const testing = std.testing;
+    const Fixture = @import("fs/test_fixture.zig").Fixture(fs.SwarmFolder);
+    var fixture: Fixture = undefined;
+    try fixture.open(8, "Desk");
+    defer fixture.close();
+
+    var network: cluster.fetcher.FakeNet = .{ .peers = &.{} };
+    var manager: cluster.BlockManager = undefined;
+    manager.fetcher = cluster.fetcher.Fetcher.init(&fixture.store, network.transport());
+    manager.holders = null;
+    var discovery: DiscoveryNode = undefined;
+    discovery.trust_store = null;
+    manager.dht_node = &discovery;
+
+    var node: Node = undefined;
+    node.store = &fixture.store;
+    node.swarm = fixture.folder;
+    _ = try fixture.folder.putBytes("Trip/notes/week.txt", "hello", null);
+    try fixture.folder.makeDir("Trip", "empty");
+    fixture.folder.block_manager = &manager;
+    const a = testing.allocator;
+    node.allocator = a;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const plan = try node.planFolder(aa, .{ .swarm = "Trip" });
+    try testing.expectEqual(@as(u64, 5), plan.total_bytes);
+
+    const files = try aa.alloc(Node.PlannedFile, 2);
+    files[0] = .{
+        .rel_path = "too-big.txt",
+        .size = 4,
+        .source = plan.files[0].source,
+    };
+    files[1] = plan.files[0];
+    const output = try std.fs.path.join(aa, &.{ fixture.dir, "copy" });
+    const result = try node.saveFolder(a, .{ .files = files, .dirs = plan.dirs, .total_bytes = 9 }, output, .{});
+    defer result.deinit(a);
+    try testing.expectEqual(@as(u32, 1), result.files_saved);
+    try testing.expectEqual(@as(u64, 5), result.bytes);
+    try testing.expectEqual(@as(u32, 1), result.failed);
+    try testing.expectEqual(error.FileTooLarge, result.first_error.?);
+    try testing.expectEqualStrings("too-big.txt", result.failed_paths[0]);
+    const content = try fixture.tmp.dir.readFileAlloc(testing.io, "copy/notes/week.txt", aa, .limited(32));
+    try testing.expectEqualStrings("hello", content);
+    try testing.expectEqual(.directory, (try fixture.tmp.dir.statFile(testing.io, "copy/empty", .{})).kind);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, "copy/too-big.txt", .{}));
+    try testing.expectError(error.PathAlreadyExists, node.saveFolder(a, plan, output, .{}));
+
+    const unsafe = try std.fs.path.join(aa, &.{ fixture.dir, "unsafe" });
+    files[0].rel_path = "../outside";
+    try testing.expectError(error.InvalidName, node.saveFolder(a, .{ .files = files, .total_bytes = 9 }, unsafe, .{}));
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, "unsafe", .{}));
+
+    const hook_output = try std.fs.path.join(aa, &.{ fixture.dir, "hook-copy" });
+    const cancel = std.atomic.Value(bool).init(false);
+    const summary = try Node.saveFolderHook(&node, aa, .{ .dir = "Trip", .to = hook_output }, &cancel);
+    try testing.expectEqual(@as(u32, 1), summary.files);
+    try testing.expectEqual(@as(u32, 0), summary.failed);
+    try testing.expectEqualStrings("hello", try fixture.tmp.dir.readFileAlloc(testing.io, "hook-copy/notes/week.txt", aa, .limited(32)));
+}
+
+test "Node.saveFolder keeps siblings after collisions and short files and reuses its buffer" {
+    const testing = std.testing;
+    const Fixture = @import("fs/test_fixture.zig").Fixture(fs.SwarmFolder);
+    var fixture: Fixture = undefined;
+    try fixture.open(8, "Desk");
+    defer fixture.close();
+    const content = try fixture.folder.putBytes("content", "hello", null);
+    const empty = try fixture.folder.putBytes("empty", "", null);
+
+    var network: cluster.fetcher.FakeNet = .{ .peers = &.{} };
+    var manager: cluster.BlockManager = undefined;
+    manager.fetcher = cluster.fetcher.Fetcher.init(&fixture.store, network.transport());
+    manager.holders = null;
+    var discovery: DiscoveryNode = undefined;
+    discovery.trust_store = null;
+    manager.dht_node = &discovery;
+    fixture.folder.block_manager = &manager;
+
+    const a = testing.allocator;
+    var node: Node = undefined;
+    node.store = &fixture.store;
+    node.swarm = fixture.folder;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const author = fixture.folder.self_id.bytes;
+    const source: Node.FileSource = .{ .swarm = .{ .cid = content.cid, .author = author } };
+    const empty_source: Node.FileSource = .{ .swarm = .{ .cid = empty.cid, .author = author } };
+    const output = try std.fs.path.join(aa, &.{ fixture.dir, "copy" });
+    var allocations = std.testing.FailingAllocator.init(a, .{});
+    const copy_allocator = allocations.allocator();
+    const result = try node.saveFolder(copy_allocator, .{
+        .files = &.{
+            .{ .rel_path = "short", .source = source, .size = 6 },
+            .{ .rel_path = "a", .source = source, .size = 5 },
+            .{ .rel_path = "a/b", .source = source, .size = 5 },
+            .{ .rel_path = "empty", .source = empty_source, .size = 0 },
+        },
+        .dirs = &.{ "a/subdir", "empty-dir" },
+        .total_bytes = 16,
+    }, output, .{});
+    defer result.deinit(copy_allocator);
+    // The buffer dominates allocations for these tiny files.
+    try testing.expect(allocations.allocated_bytes < 2 * Node.save_chunk_size);
+    try testing.expectEqual(@as(u32, 2), result.files_saved);
+    try testing.expectEqual(@as(u32, 4), result.files_attempted);
+    try testing.expectEqual(@as(u64, 5), result.bytes);
+    try testing.expectEqual(@as(u32, 3), result.failed);
+    try testing.expectEqual(error.FileIncomplete, result.first_error.?);
+    try testing.expectEqualStrings("short", result.failed_paths[0]);
+    try testing.expectEqualStrings("a/b", result.failed_paths[1]);
+    try testing.expectEqualStrings("a/subdir", result.failed_paths[2]);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, "copy/short", .{}));
+    try testing.expectEqualStrings("hello", try fixture.tmp.dir.readFileAlloc(testing.io, "copy/a", aa, .limited(32)));
+    try testing.expectEqual(@as(u64, 0), (try fixture.tmp.dir.statFile(testing.io, "copy/empty", .{})).size);
+    try testing.expectEqual(.directory, (try fixture.tmp.dir.statFile(testing.io, "copy/empty-dir", .{})).kind);
+
+    const partial_output = try std.fs.path.join(aa, &.{ fixture.dir, "partial" });
+    const partial = try node.saveFolder(a, .{
+        .files = &.{.{ .rel_path = "a", .source = source, .size = 5 }},
+        .dirs = &.{"a/subdir"},
+        .total_bytes = 5,
+    }, partial_output, .{});
+    defer partial.deinit(a);
+    try testing.expectEqual(@as(u32, 1), partial.files_saved);
+    try testing.expectEqual(@as(u32, 1), partial.files_attempted);
+    try testing.expectEqual(@as(u32, 1), partial.failed);
+    try testing.expectEqualStrings("a/subdir", partial.failed_paths[0]);
+
+    const single = try std.fs.path.join(aa, &.{ fixture.dir, "single" });
+    try testing.expectError(error.FileIncomplete, node.saveFile(a, source, single, 6, .{}));
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, "single", .{}));
+}
+
+test "Node.saveFolder reports the opened root identity once before copying entries" {
+    const testing = std.testing;
+    const Created = struct {
+        parent: std.Io.Dir,
+        calls: usize = 0,
+        identity: u64 = 0,
+        child_exists: bool = false,
+
+        fn record(ctx: ?*anyopaque, identity: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            self.identity = identity;
+            self.child_exists = if (self.parent.statFile(testing.io, "copy/child", .{})) |_| true else |_| false;
+        }
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = testing.allocator;
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    defer a.free(base);
+    const output = try std.fs.path.join(a, &.{ base, "copy" });
+    defer a.free(output);
+    var created: Created = .{ .parent = tmp.dir };
+    var node: Node = undefined;
+    const result = try node.saveFolder(a, .{
+        .files = &.{},
+        .dirs = &.{"child"},
+        .total_bytes = 0,
+    }, output, .{ .ctx = &created, .on_created = Created.record });
+    defer result.deinit(a);
+    const root = try tmp.dir.openDir(testing.io, "copy", .{});
+    defer root.close(testing.io);
+    const st = try root.stat(testing.io);
+    try testing.expectEqual(@as(usize, 1), created.calls);
+    try testing.expectEqual(@as(u64, @truncate(@as(u128, st.inode))), created.identity);
+    try testing.expect(!created.child_exists);
+    try testing.expectEqual(.directory, (try root.statFile(testing.io, "child", .{})).kind);
+}
+
+test "Node.saveFolder reports skipped names without trying to create them" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const output = try std.fs.path.join(arena, &.{ base, "copy" });
+    var node: Node = undefined;
+    const result = try node.saveFolder(testing.allocator, .{
+        .files = &.{},
+        .dirs = &.{"empty"},
+        .skipped = &.{"time:00"},
+        .total_bytes = 0,
+    }, output, .{});
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 0), result.files_attempted);
+    try testing.expectEqual(@as(u32, 1), result.failed);
+    try testing.expectEqual(error.UnsupportedName, result.first_error.?);
+    try testing.expectEqualStrings("time:00", result.failed_paths[0]);
+    try testing.expectEqual(.directory, (try tmp.dir.statFile(testing.io, "copy/empty", .{})).kind);
 }

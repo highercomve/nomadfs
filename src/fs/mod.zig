@@ -13,6 +13,7 @@ pub const remote = @import("remote.zig");
 pub const filestore = @import("filestore.zig");
 pub const manifest = @import("manifest.zig");
 pub const swarm = @import("swarm.zig");
+pub const folder_download = @import("folder_download.zig");
 /// Which roots this device must keep (what the collection may not delete).
 pub const live_set = @import("live_set.zig");
 pub const notes = @import("notes.zig");
@@ -51,6 +52,7 @@ test {
     _ = filestore;
     _ = manifest;
     _ = swarm;
+    _ = folder_download;
     _ = live_set;
     _ = notes;
     _ = media;

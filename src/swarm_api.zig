@@ -10,6 +10,7 @@
 //!   GET    /<token>/v1/files/<path>    the file; ETag: "<content id>"
 //!   PUT    /<token>/v1/files/<path>    the body becomes the file (8 MiB at most)
 //!   DELETE /<token>/v1/files/<path>
+//!   POST   /<token>/v1/save            save a folder to disk: {"dir", "to"}
 //!   GET    /<token>/v1/photos/index    the photos timeline: how many, their times, folders
 //!   GET    /<token>/v1/photos          a page of its items
 //!   GET    /<token>/v1/thumb/<path>    a small JPEG of the picture at <path>
@@ -135,6 +136,21 @@ pub const Reload = struct {
     reloadFn: *const fn (ctx: *anyopaque) anyerror!void,
 };
 
+pub const SaveRequest = struct { dir: []const u8, to: []const u8 };
+pub const SaveSummary = struct {
+    files: u32,
+    bytes: u64,
+    failed: u32,
+    failed_paths: []const []const u8,
+    first_error: ?[]const u8 = null,
+};
+
+/// Copies a folder and returns a summary owned by the request arena.
+pub const Save = struct {
+    ctx: *anyopaque,
+    saveFn: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, args: SaveRequest, cancel: *const std.atomic.Value(bool)) anyerror!SaveSummary,
+};
+
 pub const Server = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -163,6 +179,11 @@ pub const Server = struct {
         /// How the node takes the backup targets of its configuration file
         /// again (`POST backup/reload`); null: it can't.
         reload: ?Reload = null,
+    } = .{},
+    save: struct {
+        mutex: sync.Mutex = .{},
+        hook: ?Save = null,
+        busy: bool = false,
     } = .{},
     port: u16 = 0,
     listener: ?compat.Server = null,
@@ -247,6 +268,29 @@ pub const Server = struct {
         self.backup.mutex.lock();
         defer self.backup.mutex.unlock();
         self.backup.reload = reload;
+    }
+
+    /// Installs the save hook once its context has a stable address.
+    pub fn setSave(self: *Server, hook: Save) void {
+        self.save.mutex.lock();
+        defer self.save.mutex.unlock();
+        self.save.hook = hook;
+    }
+
+    fn beginSave(self: *Server) !Save {
+        self.save.mutex.lock();
+        defer self.save.mutex.unlock();
+        if (!self.running.load(.acquire)) return error.Canceled;
+        if (self.save.busy) return error.Busy;
+        const hook = self.save.hook orelse return error.Unavailable;
+        self.save.busy = true;
+        return hook;
+    }
+
+    fn endSave(self: *Server) void {
+        self.save.mutex.lock();
+        defer self.save.mutex.unlock();
+        self.save.busy = false;
     }
 
     fn holdBackup(self: *Server) ?*offsite_worker.Worker {
@@ -402,6 +446,7 @@ pub const Server = struct {
         if (!full) return conn.respond(404, "Not Found", &close, "");
         if (std.mem.eql(u8, what, "status") and rest.len == 0 and eql(method, "GET")) return self.status(arena, conn);
         if (std.mem.eql(u8, what, "list") and eql(method, "GET")) return self.list(arena, conn, try joinPath(arena, rest));
+        if (eql(what, "save") and rest.len == 0 and eql(method, "POST")) return self.saveFolder(arena, conn, &req);
         if (std.mem.eql(u8, what, "photos") and eql(method, "GET")) {
             if (rest.len == 0) return self.photosPage(arena, conn, &req);
             if (rest.len == 1 and eql(rest[0], "index")) return self.photosIndex(arena, conn, &req);
@@ -504,6 +549,44 @@ pub const Server = struct {
             e.* = .{ .name = it.name, .dir = it.dir, .size = it.size, .mtime = it.mtime, .etag = if (it.cid) |c| try arena.dupe(u8, &std.fmt.bytesToHex(c, .lower)) else null };
         }
         return conn.respond(200, "OK", &json_close, try std.json.Stringify.valueAlloc(arena, out, .{}));
+    }
+
+    fn saveFolder(self: *Server, arena: std.mem.Allocator, conn: *Conn, req: *Request) !void {
+        const limit = 32 * 1024;
+        if ((req.content_length orelse 0) > limit) return answerError(conn, error.BodyTooLarge);
+        try conn.continueIfExpected(req);
+        const body = try conn.readSmallBody(arena, req, limit);
+        const args = std.json.parseFromSliceLeaky(SaveRequest, arena, body, .{}) catch
+            return answerError(conn, error.InvalidPath);
+        if (!std.fs.path.isAbsolute(args.to) or std.mem.indexOfScalar(u8, args.to, 0) != null)
+            return answerError(conn, error.InvalidPath);
+        const hook = self.beginSave() catch |err| return answerError(conn, err);
+        var owns_slot = true;
+        defer if (owns_slot) self.endSave();
+
+        // The body is consumed. A blocking read now wakes on disconnect or
+        // server shutdown, including while the save is waiting for a fetch.
+        try conn.stream.setTimeout(0);
+        try conn.stream.setSendTimeout(idle_timeout_ms);
+        var canceled = std.atomic.Value(bool).init(false);
+        const watcher = try std.Thread.spawn(.{}, watchSaveClient, .{ conn.stream, &canceled });
+        defer {
+            conn.stream.shutdown();
+            watcher.join();
+        }
+        const result = hook.saveFn(hook.ctx, arena, args, &canceled);
+        self.endSave();
+        owns_slot = false;
+        const summary = result catch |err| return answerError(conn, err);
+        const json = std.json.Stringify.valueAlloc(arena, summary, .{}) catch |err| return answerError(conn, err);
+        return conn.respond(200, "OK", &json_close, json);
+    }
+
+    fn watchSaveClient(stream: compat.Stream, canceled: *std.atomic.Value(bool)) void {
+        var byte: [1]u8 = undefined;
+        // Extra input is invalid because the server serves one request per connection.
+        _ = stream.read(&byte) catch 0;
+        canceled.store(true, .release);
     }
 
     fn photosIndex(self: *Server, arena: std.mem.Allocator, conn: *Conn, req: *const Request) !void {
@@ -708,12 +791,14 @@ fn baseOf(req: *const Request, folder: *SwarmFolder, path: []const u8) !?[32]u8 
 fn answerError(conn: *Conn, err: anyerror) !void {
     const code: u16, const text: []const u8 = switch (err) {
         error.Changed => .{ 412, "Precondition Failed" },
-        error.Stale => .{ 409, "Conflict" },
+        error.Busy => .{ 409, "Busy" },
+        error.Stale, error.PathAlreadyExists => .{ 409, "Conflict" },
         error.NotSynced => .{ 503, "Not Synced Yet" },
         error.FileNotFound => .{ 404, "Not Found" },
-        error.InvalidPath, error.IsDirectory => .{ 400, "Bad Request" },
-        error.FileTooLarge, error.BodyTooLarge => .{ 413, "Content Too Large" },
-        error.Unavailable, error.BlockNotFound, error.NoHolders, error.NoHolderAskable, error.HoldersUnreachable, error.PeerUnreachable, error.AllAddressesFailed => .{ 503, "Unavailable" },
+        error.InvalidPath, error.InvalidName, error.UnsupportedName, error.NotADirectory, error.NotDir, error.IsDirectory => .{ 400, "Bad Request" },
+        error.FileTooLarge, error.BodyTooLarge, error.FolderTooLarge, error.FolderTooDeep => .{ 413, "Content Too Large" },
+        error.NoSpaceLeft, error.DiskQuota => .{ 507, "Insufficient Storage" },
+        error.Canceled, error.StorageDisabled, error.Unavailable, error.BlockNotFound, error.NoHolders, error.NoHolderAskable, error.HoldersUnreachable, error.PeerUnreachable, error.AllAddressesFailed => .{ 503, "Unavailable" },
         else => .{ 500, "Internal Server Error" },
     };
     return conn.respond(code, text, &.{ .{ "Connection", "close" }, .{ "X-NomadFS-Error", @errorName(err) } }, "");
@@ -749,11 +834,12 @@ fn testGetWith(arena: std.mem.Allocator, server: *Server, token: []const u8, tar
 
 /// One request with no body.
 fn testSend(arena: std.mem.Allocator, server: *Server, method: []const u8, token: []const u8, target: []const u8, headers: []const u8) !TestAnswer {
-    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", server.port);
-    const stream = try compat.tcpConnectToAddress(.{ .ip = addr });
+    return testSendBody(arena, server, method, token, target, headers, "");
+}
+
+fn testSendBody(arena: std.mem.Allocator, server: *Server, method: []const u8, token: []const u8, target: []const u8, headers: []const u8, body: []const u8) !TestAnswer {
+    const stream = try testStartRequest(arena, server, method, token, target, headers, body);
     defer stream.close();
-    try stream.setTimeout(10_000);
-    try stream.writeAll(try std.fmt.allocPrint(arena, "{s} /{s}/v1/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\n{s}Content-Length: 0\r\nConnection: close\r\n\r\n", .{ method, token, target, headers }));
     var raw: std.ArrayList(u8) = .empty;
     var buf: [4096]u8 = undefined;
     while (raw.items.len < 8 << 20) {
@@ -764,6 +850,146 @@ fn testSend(arena: std.mem.Allocator, server: *Server, method: []const u8, token
     const end = std.mem.indexOf(u8, raw.items, "\r\n\r\n") orelse return error.BadResponse;
     if (end < 12) return error.BadResponse;
     return .{ .code = try std.fmt.parseInt(u16, raw.items[9..12], 10), .head = raw.items[0..end], .body = raw.items[end + 4 ..] };
+}
+
+fn testStartRequest(arena: std.mem.Allocator, server: *Server, method: []const u8, token: []const u8, target: []const u8, headers: []const u8, body: []const u8) !compat.Stream {
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", server.port);
+    const stream = try compat.tcpConnectToAddress(.{ .ip = addr });
+    errdefer stream.close();
+    try stream.setTimeout(10_000);
+    try stream.writeAll(try std.fmt.allocPrint(arena, "{s} /{s}/v1/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\n{s}Content-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ method, token, target, headers, body.len, body }));
+    return stream;
+}
+
+test "swarm api: only the full token can save a folder to an absolute destination" {
+    const testing = std.testing;
+    var t: TestFolder = undefined;
+    try t.open(0x61, "Desk");
+    defer t.close();
+    const FakeSave = struct {
+        calls: std.atomic.Value(u32) = .init(0),
+
+        fn save(ctx: *anyopaque, _: std.mem.Allocator, args: SaveRequest, _: *const std.atomic.Value(bool)) !SaveSummary {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.calls.fetchAdd(1, .monotonic);
+            try testing.expectEqualStrings("Trip", args.dir);
+            try testing.expect(std.fs.path.isAbsolute(args.to));
+            return .{ .files = 1, .bytes = 5, .failed = 1, .failed_paths = &.{"short.txt"}, .first_error = "FileIncomplete" };
+        }
+    };
+    var fake: FakeSave = .{};
+    const server = try Server.start(testing.allocator, t.folder, null, null, t.dir);
+    defer server.stop();
+    server.setSave(.{ .ctx = &fake, .saveFn = FakeSave.save });
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const output = try std.fs.path.join(arena, &.{ t.dir, "saved" });
+    const body = try std.json.Stringify.valueAlloc(arena, SaveRequest{ .dir = "Trip", .to = output }, .{});
+    try testing.expectEqual(@as(u16, 404), (try testSendBody(arena, server, "POST", &server.content_token, "save", "", body)).code);
+    const relative = try testSendBody(arena, server, "POST", &server.token, "save", "", "{\"dir\":\"Trip\",\"to\":\"relative\"}");
+    try testing.expectEqual(@as(u16, 400), relative.code);
+    const answer = try testSendBody(arena, server, "POST", &server.token, "save", "", body);
+    try testing.expectEqual(@as(u16, 200), answer.code);
+    const summary = try std.json.parseFromSliceLeaky(SaveSummary, arena, answer.body, .{});
+    try testing.expectEqual(@as(u32, 1), summary.files);
+    try testing.expectEqual(@as(u32, 1), summary.failed);
+    try testing.expectEqualStrings("FileIncomplete", summary.first_error.?);
+    try testing.expectEqualStrings("short.txt", summary.failed_paths[0]);
+    try testing.expectEqual(@as(u32, 1), fake.calls.load(.monotonic));
+}
+
+test "swarm api: folder save errors carry an HTTP status and error name" {
+    const testing = std.testing;
+    const FakeSave = struct {
+        failure: std.atomic.Value(u16) = .init(@intFromError(error.FolderTooLarge)),
+
+        fn save(ctx: *anyopaque, _: std.mem.Allocator, _: SaveRequest, _: *const std.atomic.Value(bool)) !SaveSummary {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return @errorFromInt(self.failure.load(.acquire));
+        }
+    };
+    var t: TestFolder = undefined;
+    try t.open(0x61, "Desk");
+    defer t.close();
+    var fake: FakeSave = .{};
+    const server = try Server.start(testing.allocator, t.folder, null, null, t.dir);
+    defer server.stop();
+    server.setSave(.{ .ctx = &fake, .saveFn = FakeSave.save });
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = try std.json.Stringify.valueAlloc(arena, SaveRequest{ .dir = "Trip", .to = t.dir }, .{});
+    const cases = [_]struct { u16, anyerror }{
+        .{ 413, error.FolderTooLarge },
+        .{ 413, error.FolderTooDeep },
+        .{ 503, error.Canceled },
+        .{ 503, error.StorageDisabled },
+        .{ 404, error.FileNotFound },
+        .{ 400, error.NotADirectory },
+        .{ 400, error.InvalidName },
+        .{ 409, error.PathAlreadyExists },
+        .{ 507, error.NoSpaceLeft },
+    };
+    for (cases) |case| {
+        const code, const err = case;
+        fake.failure.store(@intFromError(err), .release);
+        const answer = try testSendBody(arena, server, "POST", &server.token, "save", "", body);
+        try testing.expectEqual(code, answer.code);
+        const header = try std.fmt.allocPrint(arena, "X-NomadFS-Error: {s}", .{@errorName(err)});
+        try testing.expect(std.mem.indexOf(u8, answer.head, header) != null);
+    }
+}
+
+test "swarm api: one save runs at a time and client disconnect cancels it" {
+    const testing = std.testing;
+    const FakeSave = struct {
+        started: std.atomic.Value(bool) = .init(false),
+        disconnected: std.atomic.Value(bool) = .init(false),
+
+        fn save(ctx: *anyopaque, _: std.mem.Allocator, _: SaveRequest, cancel: *const std.atomic.Value(bool)) !SaveSummary {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.started.store(true, .release);
+            for (0..500) |_| {
+                if (cancel.load(.acquire)) {
+                    self.disconnected.store(true, .release);
+                    return error.Canceled;
+                }
+                sync.sleep(10 * std.time.ns_per_ms);
+            }
+            return error.TestTimeout;
+        }
+    };
+    var t: TestFolder = undefined;
+    try t.open(0x61, "Desk");
+    defer t.close();
+    var fake: FakeSave = .{};
+    const server = try Server.start(testing.allocator, t.folder, null, null, t.dir);
+    defer server.stop();
+    server.setSave(.{ .ctx = &fake, .saveFn = FakeSave.save });
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = try std.json.Stringify.valueAlloc(arena, SaveRequest{ .dir = "Trip", .to = t.dir }, .{});
+    {
+        const stream = try testStartRequest(arena, server, "POST", &server.token, "save", "", body);
+        defer stream.close();
+        for (0..500) |_| {
+            if (fake.started.load(.acquire)) break;
+            sync.sleep(10 * std.time.ns_per_ms);
+        }
+        try testing.expect(fake.started.load(.acquire));
+        const busy = try testSendBody(arena, server, "POST", &server.token, "save", "", body);
+        try testing.expectEqual(@as(u16, 409), busy.code);
+        try testing.expect(std.mem.indexOf(u8, busy.head, "X-NomadFS-Error: Busy") != null);
+        try testing.expectEqual(@as(u16, 200), (try testGet(arena, server, "status")).code);
+        try testing.expect(!fake.disconnected.load(.acquire));
+    }
+    for (0..500) |_| {
+        if (fake.disconnected.load(.acquire)) break;
+        sync.sleep(10 * std.time.ns_per_ms);
+    }
+    try testing.expect(fake.disconnected.load(.acquire));
 }
 
 test "swarm api: the photos index and pages, and 409 once the folder changed" {

@@ -70,7 +70,7 @@ pub const Listing = struct {
 
 /// Decodes an encoded dir block (a dir from a tree, or a share listing).
 pub fn decodeListing(allocator: std.mem.Allocator, bytes: []const u8) !Listing {
-    var it = switch (try codec.decode(bytes)) {
+    var it = switch (try codec.decodeWithNameErrors(bytes)) {
         .dir => |d| d,
         else => return error.NotADirectory,
     };
