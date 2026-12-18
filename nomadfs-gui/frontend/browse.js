@@ -6,7 +6,8 @@ import { fileType, iconFor } from "./file-types.js";
 import { row } from "./overlays.js";
 import { FileTable } from "./file-table.js";
 import { syncBack, registerUp } from "./back.js";
-import { isRunning, devices, setDevices, deviceTitle, deviceBadge } from "./state.js";
+import { isRunning, devices, setDevices, deviceTitle, deviceBadge, onNodeChange, nodeSession } from "./state.js";
+import { openDeviceMap, closeDeviceMap, updateDeviceMap } from "./device-map.js";
 import { fileMenu } from "./file-actions.js";
 import { downloadFile, downloadFolder } from "./downloads.js";
 import { openPreview, closePreview } from "./preview.js";
@@ -17,11 +18,32 @@ const { invoke } = window.oriel;
 // The current location: [] = device list; [{device}] = its shares;
 // then one {name, cid} per folder below the share.
 let path = [];
+let devicesView = "list";
+let emptyText = "";
+
+function openDevice(d) {
+  path = [{ name: deviceTitle(d), device: d }];
+  showLocation();
+}
+
+export function syncDevicesView() {
+  const root = path.length === 0;
+  const map = root && devicesView === "map";
+  $("devices-views").hidden = !root;
+  $("devices-view-list").setAttribute("aria-pressed", String(!map));
+  $("devices-view-map").setAttribute("aria-pressed", String(map));
+  $("remote-scroll").hidden = map;
+  $("remote-empty").hidden = map || !emptyText;
+  $("devices-map").hidden = !map;
+  if (map && document.body.dataset.view === "browse") openDeviceMap(openDevice);
+  else closeDeviceMap();
+}
 
 function renderCrumbs() {
   $("remote-head").hidden = path.length === 0;
   $("device-about").hidden = path.length === 0;
   $("browse-tools").hidden = path.length === 0;
+  syncDevicesView();
   renderNavDevices();
   const parts = [{ label: "Devices" }, ...path.map((p) => ({ label: p.name }))];
   drawCrumbs($("crumbs"), parts.map((part, i) => ({ ...part, go: () => { path = path.slice(0, i); showLocation(); } })));
@@ -29,9 +51,10 @@ function renderCrumbs() {
 }
 
 function setEmpty(text) {
+  emptyText = text || "";
   const el = $("remote-empty");
-  el.hidden = !text;
-  el.textContent = text || "";
+  el.hidden = !emptyText || !$("devices-map").hidden;
+  el.textContent = emptyText;
 }
 
 /** Reachable devices in the drawer, like a file manager's locations. */
@@ -75,12 +98,14 @@ function busy(on) {
 // empty device list a few times before settling on "none reachable".
 let deviceRetries = 0;
 
-async function showDevices() {
+async function showDevices(snapshot) {
   path = [];
   renderCrumbs();
   const nav = ++browseNav;
+  const session = nodeSession();
   const list = $("remote-list");
   if (!isRunning()) {
+    busy(false);
     list.replaceChildren();
     setEmpty("Start the node, then add your other devices under Connect devices.");
     browseShowing = "";
@@ -93,13 +118,14 @@ async function showDevices() {
   busy(true);
   let found;
   try {
-    found = await invoke("remote_devices", null);
+    found = snapshot ?? await invoke("remote_devices", null);
   } catch (err) {
-    found = [];
+    found = devices();
     if (nav === browseNav) snack(`Devices failed: ${err}`);
   }
-  if (nav !== browseNav) return;
+  if (nav !== browseNav || session !== nodeSession()) return;
   setDevices(found);
+  updateDeviceMap();
   browseShowing = "devices";
   busy(false);
   listLoaded(list);
@@ -129,7 +155,7 @@ async function showDevices() {
       iconClass: "device",
       headline: title,
       meta: `${badge} · ${fpShort}${qualifier} · ${sharesText}`,
-      onClick: () => { path = [{ name: title, device: d }]; showLocation(); },
+      onClick: () => openDevice(d),
       actions: [{ icon: "info", label: `About ${title}`, run: () => openDeviceInfo(title, d.peer) }],
     }));
   }
@@ -298,8 +324,8 @@ const deviceKey = (list) => list.map((d) => d.peer).sort().join(",");
 /** Runs `showDevices` or a drawer refresh when the reachable set changes. */
 function refreshDevicesNow(list) {
   if (deviceKey(list) === deviceKey(devices())) return;
-  if (document.body.dataset.view === "browse" && path.length === 0) showDevices();
-  else { setDevices(list); renderNavDevices(); }
+  if (document.body.dataset.view === "browse" && path.length === 0) showDevices(list);
+  else { setDevices(list); renderNavDevices(); updateDeviceMap(); }
 }
 
 /** Wiring attaches once, from app.js: the device watcher, the two Browse
@@ -309,23 +335,43 @@ let ctx = null; // injected: instal deps from the root
 export function installBrowse({ setView, nodeState }) {
   ctx = { setView, nodeState };
   buildBrowseTable();
+  for (const view of ["list", "map"]) {
+    $(`devices-view-${view}`).addEventListener("click", () => {
+      devicesView = view;
+      syncDevicesView();
+      syncBack();
+    });
+  }
+  let session = nodeSession();
+  onNodeChange(() => {
+    if (session !== nodeSession()) {
+      session = nodeSession();
+      setDevices([]);
+      renderNavDevices();
+    }
+    updateDeviceMap();
+  });
   $("device-about").addEventListener("click", () => { if (path.length) openDeviceInfo(path[0].name, path[0].device.peer); });
   $("remote-refresh").addEventListener("click", () => (path.length ? refreshLocation() : showDevices()));
   registerUp({
-    depth: () => (((document.body.dataset.view || "browse") !== "browse") ? 1 + path.length : path.length),
+    depth: () => path.length + Number(devicesView === "map") + Number((document.body.dataset.view || "browse") !== "browse"),
     up: () => {
       const view = document.body.dataset.view || "browse";
       if (view !== "browse") { ctx.setView("browse"); if (path.length) showLocation(); }
       else if (path.length) { path.pop(); path.length ? showLocation() : showDevices(); }
+      else if (devicesView === "map") { devicesView = "list"; syncDevicesView(); syncBack(); $("devices-view-list").focus(); }
     },
   });
   // Devices come and go (a phone wakes, a laptop rejoins): keep the drawer's
   // list current, and the Browse list when it shows the devices.
+  let checking = false;
   setInterval(async () => {
-    if (!isRunning() || document.hidden) return;
+    if (checking || !isRunning() || document.hidden) return;
+    const session = nodeSession();
+    checking = true;
     let now;
-    try { now = await invoke("remote_devices", null); } catch { return; }
-    refreshDevicesNow(now);
+    try { now = await invoke("remote_devices", null); } catch { return; } finally { checking = false; }
+    if (isRunning() && session === nodeSession()) refreshDevicesNow(now);
   }, 10000);
 }
 

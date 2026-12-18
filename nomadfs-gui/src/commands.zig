@@ -636,6 +636,13 @@ pub const RemoteDevice = struct {
     mount_name: []const u8, // exactly what the mount shows (device_names.assign)
 };
 
+pub fn discoveryStatus() ?nomadfs.Node.DiscoveryStatus {
+    g_mutex.lock();
+    defer g_mutex.unlock();
+    const node = runningNode() orelse return null;
+    return node.discoveryStatus();
+}
+
 /// `invoke("remote_devices")`: every reachable device and what it shares.
 /// Devices that don't answer are left out.
 pub fn remoteDevices(gpa: std.mem.Allocator) ![]RemoteDevice {
