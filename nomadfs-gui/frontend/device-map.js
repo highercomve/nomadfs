@@ -3,13 +3,18 @@ import { devices, deviceBadge, deviceTitle, isRunning, isStarting, nodeSession }
 
 const phases = {
   waiting: "Waiting for the next discovery round",
+  bootstrapping: "Connecting to bootstrap peers…",
   reconnecting: "Reconnecting to known peers…",
   looking_up: "Looking for peers…",
+  maintaining: "Updating the peer table…",
 };
 
 let openPeer = null;
 let timer;
-let pending = false;
+// Each opening counts: a status reply from an earlier opening is not shown,
+// and does not hold back this one's first request.
+let opening = 0;
+let pendingOpening = -1;
 let session;
 let previous = new Map();
 let graphKey;
@@ -18,7 +23,12 @@ const clock = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
 export function openDeviceMap(onOpen) {
   if (openPeer) return;
   openPeer = onOpen;
-  previous = new Map(devices().map((d) => [d.peer, deviceTitle(d)]));
+  opening++;
+  // Another node session's log is not this one's. Devices already reachable
+  // when the map opens did not just arrive, so they are not logged.
+  if (session !== nodeSession()) clearActivity();
+  session = nodeSession();
+  previous = new Map(isRunning() ? devices().map((d) => [d.peer, deviceTitle(d)]) : []);
   updateDeviceMap();
   pollDiscovery();
   timer = setInterval(pollDiscovery, 1000);
@@ -36,8 +46,7 @@ export function updateDeviceMap() {
   const current = new Map(peers.map((d) => [d.peer, deviceTitle(d)]));
   if (session !== nodeSession() || !isRunning()) {
     session = nodeSession();
-    $("device-map-activity").replaceChildren();
-    $("device-map-activity-empty").hidden = false;
+    clearActivity();
     previous = new Map();
     showDiscovery(null);
   }
@@ -72,6 +81,11 @@ function peerNode(peer) {
   return item;
 }
 
+function clearActivity() {
+  $("device-map-activity").replaceChildren();
+  $("device-map-activity-empty").hidden = false;
+}
+
 function addActivity(title, change) {
   const activity = $("device-map-activity");
   const item = document.createElement("li");
@@ -98,19 +112,20 @@ function showDiscovery(status) {
 }
 
 async function pollDiscovery() {
-  if (!openPeer || pending || document.hidden || !isRunning()) return;
+  if (!openPeer || pendingOpening === opening || document.hidden || !isRunning()) return;
   const requestedSession = nodeSession();
-  const isCurrent = () => openPeer && isRunning() && requestedSession === nodeSession();
-  pending = true;
+  const requestedOpening = opening;
+  const isCurrent = () => openPeer && opening === requestedOpening && isRunning() && requestedSession === nodeSession();
+  pendingOpening = requestedOpening;
+  let status = null;
   try {
-    const status = await window.oriel.invoke("discovery_status", null);
-    if (isCurrent()) showDiscovery(status);
-  } catch {
-    if (isCurrent()) {
-      showDiscovery(null);
-      $("device-map-status").textContent = "Discovery status unavailable";
-    }
-  } finally {
-    pending = false;
+    status = await window.oriel.invoke("discovery_status", null);
+  } catch {}
+  finally {
+    if (pendingOpening === requestedOpening) pendingOpening = -1;
   }
+  if (!isCurrent()) return;
+  // null: the backend has no running node (the page has yet to hear it stopped).
+  showDiscovery(status);
+  if (!status) $("device-map-status").textContent = "Discovery status unavailable";
 }

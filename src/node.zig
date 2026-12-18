@@ -1543,16 +1543,16 @@ pub const Node = struct {
     }
 
     fn runBootstrap(self: *Node, peer_urls: [][]const u8, swarm_key: []const u8) void {
-        self.setDiscoveryPhase(.reconnecting);
         defer self.setDiscoveryPhase(.waiting);
+        self.setDiscoveryPhase(.bootstrapping);
         for (peer_urls) |peer_url| {
             if (!self.bootstrap_running.load(.acquire)) return;
             self.connectBootstrapPeer(peer_url, swarm_key);
         }
+        self.setDiscoveryPhase(.reconnecting);
         self.dialKnownPeers(swarm_key);
 
         std.debug.print("Bootstrap connections complete. Starting periodic peer discovery and maintenance...\n", .{});
-        const discovery_node = self.discovery_node;
 
         // 1. Initial Self-Lookup (Once)
         if (self.bootstrap_running.load(.acquire)) {
@@ -1561,10 +1561,11 @@ pub const Node = struct {
             std.debug.print("Initial self-lookup complete. Routing table dump:\n", .{});
             {
                 // Request handlers change the table under this mutex.
-                discovery_node.mutex.lock();
-                defer discovery_node.mutex.unlock();
-                discovery_node.routing_table.dump();
+                self.discovery_node.mutex.lock();
+                defer self.discovery_node.mutex.unlock();
+                self.discovery_node.routing_table.dump();
             }
+            self.setDiscoveryPhase(.maintaining);
             self.rememberPeers();
         }
         self.setDiscoveryPhase(.waiting);
@@ -1580,35 +1581,47 @@ pub const Node = struct {
             // Cut off from every anchor (the relay, the bootstrap peers):
             // look again every few seconds, not every 30.
             defer next_round_ns = self.nextRoundNs();
-            // What PINGs say about this device: the network may have
-            // changed under us (Wi-Fi to mobile data and back).
-            discovery_node.setRole(net.discovery.rpc.Roles.metered, !net.local_addrs.onUnmeteredNetwork());
-            // Devices the command line added while this node runs (--invite,
-            // --trust, --revoke): merged in, and vouched for to the swarm by
-            // the membership push like any other member.
-            if (self.trust_store.syncFromDisk() catch false) std.debug.print("trust: picked up changes to {s}\n", .{self.trust_store.path});
-            // Back in touch with devices we lost (we changed networks, they
-            // woke up), then ask around for new ones, then remember them all.
-            self.setDiscoveryPhase(.reconnecting);
-            self.dialKnownPeers(swarm_key);
-            self.discoverPeers();
-            self.rememberPeers();
-            if (round % 2 != 1) continue;
-            discovery_node.refreshBuckets() catch |err| {
-                std.debug.print("Bucket refresh error: {any}\n", .{err});
-            };
-            // Revocation anti-entropy: the push-on-connect path misses peers
-            // that never dial us until they do.
-            _ = discovery_node.sweepRevocations(4) catch |err| {
-                std.debug.print("Revocation sweep error: {any}\n", .{err});
-            };
-            _ = discovery_node.sweepAdmissions(4) catch |err| {
-                std.debug.print("Membership sweep error: {any}\n", .{err});
-            };
+            self.maintenanceRound(round, swarm_key);
+            self.setDiscoveryPhase(.waiting);
         }
     }
 
-    pub const DiscoveryPhase = enum { waiting, reconnecting, looking_up };
+    /// One pass of the bootstrap loop: reconnect, look up, remember, and on
+    /// every other round the slower table and membership upkeep.
+    fn maintenanceRound(self: *Node, round: u32, swarm_key: []const u8) void {
+        const discovery_node = self.discovery_node;
+        // What PINGs say about this device: the network may have
+        // changed under us (Wi-Fi to mobile data and back).
+        discovery_node.setRole(net.discovery.rpc.Roles.metered, !net.local_addrs.onUnmeteredNetwork());
+        // Devices the command line added while this node runs (--invite,
+        // --trust, --revoke): merged in, and vouched for to the swarm by
+        // the membership push like any other member.
+        if (self.trust_store.syncFromDisk() catch false) std.debug.print("trust: picked up changes to {s}\n", .{self.trust_store.path});
+        // Back in touch with devices we lost (we changed networks, they
+        // woke up), then ask around for new ones, then remember them all.
+        self.setDiscoveryPhase(.reconnecting);
+        self.dialKnownPeers(swarm_key);
+        self.discoverPeers();
+        self.setDiscoveryPhase(.maintaining);
+        self.rememberPeers();
+        if (round % 2 != 1) return;
+        discovery_node.refreshBuckets() catch |err| {
+            std.debug.print("Bucket refresh error: {any}\n", .{err});
+        };
+        // Revocation anti-entropy: the push-on-connect path misses peers
+        // that never dial us until they do.
+        _ = discovery_node.sweepRevocations(4) catch |err| {
+            std.debug.print("Revocation sweep error: {any}\n", .{err});
+        };
+        _ = discovery_node.sweepAdmissions(4) catch |err| {
+            std.debug.print("Membership sweep error: {any}\n", .{err});
+        };
+    }
+
+    /// What the bootstrap thread is doing: dialing the configured anchors,
+    /// redialing known devices, the peer lookup, the upkeep after it
+    /// (remembering peers, bucket refresh, membership sweeps), or sleeping.
+    pub const DiscoveryPhase = enum { waiting, bootstrapping, reconnecting, looking_up, maintaining };
     pub const DiscoveryStatus = struct {
         phase: DiscoveryPhase = .waiting,
         completed_rounds: u32 = 0,
@@ -1635,14 +1648,12 @@ pub const Node = struct {
             std.debug.print("Peer lookup error: {any}\n", .{err});
             failed = true;
         };
+        // The phase stays: the caller moves on to the next step.
         self.discovery_status_mutex.lock();
         defer self.discovery_status_mutex.unlock();
-        self.discovery_status = .{
-            .phase = .waiting,
-            .completed_rounds = self.discovery_status.completed_rounds +% 1,
-            .last_finished_at = nowSeconds(),
-            .last_failed = failed,
-        };
+        self.discovery_status.completed_rounds +%= 1;
+        self.discovery_status.last_finished_at = nowSeconds();
+        self.discovery_status.last_failed = failed;
     }
 
     const Redial = struct { at_ms: i64, failures: u8 };

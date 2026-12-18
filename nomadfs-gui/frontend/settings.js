@@ -3,8 +3,7 @@
 import { $, snack, listLoading, listLoaded } from "./core.js";
 import { formatDate } from "./format.js";
 import { row, askDialog } from "./overlays.js";
-import { isRunning, ensureConfig, setDevices, deviceTitle } from "./state.js";
-import { renderNavDevices } from "./browse.js";
+import { isRunning, ensureConfig, setDevices, devicesTicket, deviceTitle } from "./state.js";
 
 const { invoke } = window.oriel;
 
@@ -92,9 +91,9 @@ export function installSettings({ setView, nodeState }) {
       let reachable = [];
       if (isRunning()) {
         try {
+          const ticket = devicesTicket();
           reachable = await invoke("remote_devices", null);
-          setDevices(reachable);
-          renderNavDevices();
+          setDevices(reachable, ticket);
         } catch {}
       }
       const unpaired = reachable.filter((d) => !d.trusted);
