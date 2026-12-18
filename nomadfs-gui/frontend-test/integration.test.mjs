@@ -6,6 +6,14 @@ import assert from 'node:assert/strict';
 
 const byId = new Map();
 
+// The app leaves timers behind (the device and map polls, the snackbar, the
+// empty-list retry): unref them so the process ends when the tests do. Short
+// timeouts stay, since the tests themselves await those.
+const realSetInterval = globalThis.setInterval;
+globalThis.setInterval = (...args) => { const t = realSetInterval(...args); t?.unref?.(); return t; };
+const realSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms, ...args) => { const t = realSetTimeout(fn, ms, ...args); if (ms >= 1000) t?.unref?.(); return t; };
+
 const el = (id) => {
   if (!byId.has(id)) byId.set(id, {
     id, style: { setProperty() {} }, dataset: {}, hidden: true, title: '', value: '',
@@ -76,18 +84,19 @@ globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, addListe
 globalThis.getSelection = () => ({ toString: () => '', removeAllRanges() {}, addRange() {} });
 
 const invokeCalls = [];
+let remoteDevices = [];
 async function logInvoke(cmd) {
   invokeCalls.push(cmd);
   switch (cmd) {
     case 'app_info': return { zig: 'test', mode: 'test', dev: true };
     case 'node_state': return { running: true, device_id: 'd'.repeat(24) };
-    case 'remote_devices': return [];
+    case 'remote_devices': return remoteDevices;
     case 'discovery_status': return { phase: 'looking_up', completed_rounds: 0, last_finished_at: 0, last_failed: false };
     case 'shares_local': return [];
     case 'downloads_list': return [];
     case 'downloads_dir': return '/tmp/nf-test';
     case 'notes_list': return { notes: [], notebooks: [] };
-    case 'swarm_list': return { entries: 0, peers_synced: 0, peers_failed: 0, last_sync: 0 };
+    case 'swarm_list': return { entries: 0, peers_synced: 0, peers_failed: 0, last_sync: 0, items: [] };
     case 'ensure_config': return { path: '/tmp/nf-test-config' };
     default: return {};
   }
@@ -96,8 +105,6 @@ async function logInvoke(cmd) {
 let bootError = null;
 const app = await import('../frontend/app.js').catch((e) => { bootError = e; });
 await new Promise((r) => setTimeout(r, 60));
-// boot leaves real recurring timers behind; let the process end after the tests.
-test.after(() => { try { for (const h of process._getActiveResources?.() ?? []) h.unref?.(); } catch {} });
 
 function firePopstate(event = { state: null, key: '' }) {
   const fn = windowListeners.get('popstate');
@@ -117,13 +124,39 @@ test('the real graph boots and the More sheet toggles from its captured wiring',
 test('Browse switches between the device list and live discovery map', async () => {
   assert.ok(!bootError, String(bootError?.stack || bootError));
   el('devices-view-map').fire('click');
-  await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 0));
   assert.equal(el('devices-map').hidden, false);
   assert.equal(el('remote-scroll').hidden, true);
   assert.match(el('device-map-status').textContent, /Looking for peers/);
   firePopstate();
   assert.equal(el('devices-map').hidden, true);
   assert.equal(el('remote-scroll').hidden, false);
+});
+
+test('the Browse device list follows the cache: a new node session empties it, a first share redraws it', async () => {
+  const { showDevices } = await import('../frontend/browse.js');
+  const state = await import('../frontend/state.js');
+  const list = el('remote-list');
+  const rows = [];
+  list.replaceChildren = (...nodes) => { rows.length = 0; rows.push(...nodes); };
+  list.appendChild = (node) => { rows.push(node); return node; };
+  const metas = () => rows.map((r) => r.textContent || JSON.stringify(r.meta ?? ''));
+  remoteDevices = [{ peer: 'p1', trusted: true, label: 'Laptop', mount_name: 'Laptop', fingerprint: 'f'.repeat(16), shares: [] }];
+  await showDevices();
+  assert.equal(rows.length, 1, 'one device row');
+  assert.equal(el('remote-empty').textContent, '');
+
+  // The same peer publishes its first share: the next fetch redraws its row.
+  remoteDevices = [{ ...remoteDevices[0], shares: [{ name: 'Music', size: 5, cid: 'c' }] }];
+  state.setDevices(remoteDevices, state.devicesTicket());
+  assert.equal(rows.length, 1);
+  assert.equal(state.devices()[0].shares.length, 1);
+
+  // The swarm key rotates (a new node session): the old row goes at once.
+  state.setRunning(true, 'rotated');
+  assert.equal(rows.length, 0, 'no stale row left to click');
+  assert.match(el('remote-empty').textContent, /No devices reachable/);
+  remoteDevices = [];
 });
 
 test("Back runs the provider chain through the real modules; one press closes the preview, not the folder", async () => {

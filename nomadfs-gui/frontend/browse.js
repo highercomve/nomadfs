@@ -6,7 +6,7 @@ import { fileType, iconFor } from "./file-types.js";
 import { row } from "./overlays.js";
 import { FileTable } from "./file-table.js";
 import { syncBack, registerUp } from "./back.js";
-import { isRunning, devices, setDevices, deviceTitle, deviceBadge, onNodeChange, nodeSession } from "./state.js";
+import { isRunning, devices, setDevices, devicesTicket, onDevicesChange, onNodeChange, deviceTitle, deviceBadge } from "./state.js";
 import { openDeviceMap, closeDeviceMap, updateDeviceMap } from "./device-map.js";
 import { fileMenu } from "./file-actions.js";
 import { downloadFile, downloadFolder } from "./downloads.js";
@@ -98,48 +98,55 @@ function busy(on) {
 // empty device list a few times before settling on "none reachable".
 let deviceRetries = 0;
 
-async function showDevices(snapshot) {
+async function showDevices() {
   path = [];
   renderCrumbs();
   const nav = ++browseNav;
-  const session = nodeSession();
-  const list = $("remote-list");
   if (!isRunning()) {
     busy(false);
-    list.replaceChildren();
-    setEmpty("Start the node, then add your other devices under Connect devices.");
     browseShowing = "";
+    drawDeviceList();
     return;
   }
+  const list = $("remote-list");
   if (browseShowing !== "devices") {
     setEmpty("");
     listLoading(list);
   }
   busy(true);
-  let found;
+  const ticket = devicesTicket();
   try {
-    found = snapshot ?? await invoke("remote_devices", null);
+    setDevices(await invoke("remote_devices", null), ticket);
   } catch (err) {
-    found = devices();
+    // Keep what we had: the node session check clears it when the node goes.
     if (nav === browseNav) snack(`Devices failed: ${err}`);
   }
-  if (nav !== browseNav || session !== nodeSession()) return;
-  setDevices(found);
-  updateDeviceMap();
+  if (nav !== browseNav) return;
   browseShowing = "devices";
   busy(false);
   listLoaded(list);
-  renderNavDevices();
+  drawDeviceList();
+  if (!devices().length && isRunning() && deviceRetries < 5) {
+    deviceRetries++;
+    setTimeout(() => { if (path.length === 0 && browseShowing === "devices") showDevices(); }, 2000);
+  } else if (devices().length) {
+    deviceRetries = 0;
+  }
+}
+
+/** The device list from the cache: drawn by showDevices, and again whenever
+ *  the cache changes while the list is what Browse shows. */
+function drawDeviceList() {
+  const list = $("remote-list");
   list.replaceChildren();
-  if (!devices().length) {
-    setEmpty("No devices reachable yet. Add one under Connect devices.");
-    if (deviceRetries < 5) {
-      deviceRetries++;
-      setTimeout(() => { if (path.length === 0) showDevices(); }, 2000);
-    }
+  if (!isRunning()) {
+    setEmpty("Start the node, then add your other devices under Connect devices.");
     return;
   }
-  deviceRetries = 0;
+  if (!devices().length) {
+    setEmpty("No devices reachable yet. Add one under Connect devices.");
+    return;
+  }
   setEmpty("");
   for (const d of devices()) {
     const total = d.shares.reduce((s, x) => s + x.size, 0);
@@ -319,13 +326,14 @@ async function refreshLocation() {
   if (nav === browseNav && path[0]?.device.peer === peer) showLocation();
 }
 
-const deviceKey = (list) => list.map((d) => d.peer).sort().join(",");
-
-/** Runs `showDevices` or a drawer refresh when the reachable set changes. */
-function refreshDevicesNow(list) {
-  if (deviceKey(list) === deviceKey(devices())) return;
-  if (document.body.dataset.view === "browse" && path.length === 0) showDevices(list);
-  else { setDevices(list); renderNavDevices(); updateDeviceMap(); }
+/** A device's page lists its shares from the cache: follow a newer reply
+ *  (a share added, removed or grown) without waiting for Refresh. */
+function refreshOpenDevice() {
+  const open = path[0].device;
+  const fresh = devices().find((d) => d.peer === open.peer);
+  if (!fresh || JSON.stringify(fresh.shares) === JSON.stringify(open.shares)) return;
+  path[0] = { ...path[0], device: fresh };
+  showLocation();
 }
 
 /** Wiring attaches once, from app.js: the device watcher, the two Browse
@@ -342,15 +350,15 @@ export function installBrowse({ setView, nodeState }) {
       syncBack();
     });
   }
-  let session = nodeSession();
-  onNodeChange(() => {
-    if (session !== nodeSession()) {
-      session = nodeSession();
-      setDevices([]);
-      renderNavDevices();
-    }
+  // One place reacts to the device cache, whoever refreshed it (this screen,
+  // its poll, Settings) and whatever changed (a device, a name, its shares).
+  onDevicesChange(() => {
+    renderNavDevices();
     updateDeviceMap();
+    if (browseShowing === "devices" && path.length === 0) drawDeviceList();
+    else if (path.length === 1) refreshOpenDevice();
   });
+  onNodeChange(updateDeviceMap); // the map says when the node starts or stops
   $("device-about").addEventListener("click", () => { if (path.length) openDeviceInfo(path[0].name, path[0].device.peer); });
   $("remote-refresh").addEventListener("click", () => (path.length ? refreshLocation() : showDevices()));
   registerUp({
@@ -367,15 +375,13 @@ export function installBrowse({ setView, nodeState }) {
   let checking = false;
   setInterval(async () => {
     if (checking || !isRunning() || document.hidden) return;
-    const session = nodeSession();
+    const ticket = devicesTicket();
     checking = true;
-    let now;
-    try { now = await invoke("remote_devices", null); } catch { return; } finally { checking = false; }
-    if (isRunning() && session === nodeSession()) refreshDevicesNow(now);
+    try { setDevices(await invoke("remote_devices", null), ticket); } catch {} finally { checking = false; }
   }, 10000);
 }
 
-export { renderNavDevices, showDevices, showLocation, refreshDevicesNow };
+export { renderNavDevices, showDevices, showLocation };
 
 /** For app.js: is Browse inside a folder (nav items re-show the devices). */
 export const browsePath = () => path;
