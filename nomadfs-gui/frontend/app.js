@@ -16,7 +16,7 @@ import { loadOffsite, installOffsite } from "./offsite.js";
 import { loadAbout, openDetails, installAbout } from "./about.js";
 import { loadPhotos, installPhotos } from "./photos.js";
 import { installUpdates } from "./updates.js";
-import { renderNavDevices, showDevices, installBrowse, browsePath, resetDeviceRetries } from "./browse.js";
+import { renderNavDevices, showDevices, installBrowse, browsePath, resetDeviceRetries, syncDevicesView } from "./browse.js";
 import { isRunning, setRunning, setStarting, onNodeChange, ensureConfig } from "./state.js";
 const { invoke } = window.oriel;
 
@@ -46,6 +46,7 @@ for (const it of document.querySelectorAll("#more-sheet .sheet-item")) {
 
 export function setView(view) {
   document.body.dataset.view = view;
+  syncDevicesView();
   for (const item of document.querySelectorAll(".nav-item[data-view], .bar-item[data-view]")) {
     item.classList.toggle("active", item.dataset.view === view);
   }

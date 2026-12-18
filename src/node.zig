@@ -96,6 +96,8 @@ pub const Node = struct {
     /// previews, the swarm folder); null without block storage.
     read_ahead: ?*fs.ReadAhead,
     bootstrap_thread: ?std.Thread = null,
+    discovery_status_mutex: sync.Mutex = .{},
+    discovery_status: DiscoveryStatus = .{},
     /// Sorts blocks stored before the read cache existed, once (sortLegacyCache).
     cache_thread: ?std.Thread = null,
     cache_running: std.atomic.Value(bool) = .init(false),
@@ -1541,6 +1543,8 @@ pub const Node = struct {
     }
 
     fn runBootstrap(self: *Node, peer_urls: [][]const u8, swarm_key: []const u8) void {
+        self.setDiscoveryPhase(.reconnecting);
+        defer self.setDiscoveryPhase(.waiting);
         for (peer_urls) |peer_url| {
             if (!self.bootstrap_running.load(.acquire)) return;
             self.connectBootstrapPeer(peer_url, swarm_key);
@@ -1553,9 +1557,7 @@ pub const Node = struct {
         // 1. Initial Self-Lookup (Once)
         if (self.bootstrap_running.load(.acquire)) {
             std.debug.print("Starting initial self-lookup...\n", .{});
-            discovery_node.lookup(self.connection_manager.node_id) catch |err| {
-                std.debug.print("Error during self-lookup: {any}\n", .{err});
-            };
+            self.discoverPeers();
             std.debug.print("Initial self-lookup complete. Routing table dump:\n", .{});
             {
                 // Request handlers change the table under this mutex.
@@ -1565,6 +1567,7 @@ pub const Node = struct {
             }
             self.rememberPeers();
         }
+        self.setDiscoveryPhase(.waiting);
 
         // 2. Keep finding devices. A personal swarm is a handful of devices
         // that come and go (a phone joins after this one started, a laptop
@@ -1586,10 +1589,9 @@ pub const Node = struct {
             if (self.trust_store.syncFromDisk() catch false) std.debug.print("trust: picked up changes to {s}\n", .{self.trust_store.path});
             // Back in touch with devices we lost (we changed networks, they
             // woke up), then ask around for new ones, then remember them all.
+            self.setDiscoveryPhase(.reconnecting);
             self.dialKnownPeers(swarm_key);
-            discovery_node.lookup(self.connection_manager.node_id) catch |err| {
-                std.debug.print("Peer lookup error: {any}\n", .{err});
-            };
+            self.discoverPeers();
             self.rememberPeers();
             if (round % 2 != 1) continue;
             discovery_node.refreshBuckets() catch |err| {
@@ -1604,6 +1606,43 @@ pub const Node = struct {
                 std.debug.print("Membership sweep error: {any}\n", .{err});
             };
         }
+    }
+
+    pub const DiscoveryPhase = enum { waiting, reconnecting, looking_up };
+    pub const DiscoveryStatus = struct {
+        phase: DiscoveryPhase = .waiting,
+        completed_rounds: u32 = 0,
+        last_finished_at: u64 = 0,
+        last_failed: bool = false,
+    };
+
+    pub fn discoveryStatus(self: *Node) DiscoveryStatus {
+        self.discovery_status_mutex.lock();
+        defer self.discovery_status_mutex.unlock();
+        return self.discovery_status;
+    }
+
+    fn setDiscoveryPhase(self: *Node, phase: DiscoveryPhase) void {
+        self.discovery_status_mutex.lock();
+        defer self.discovery_status_mutex.unlock();
+        self.discovery_status.phase = phase;
+    }
+
+    fn discoverPeers(self: *Node) void {
+        self.setDiscoveryPhase(.looking_up);
+        var failed = false;
+        self.discovery_node.lookup(self.connection_manager.node_id) catch |err| {
+            std.debug.print("Peer lookup error: {any}\n", .{err});
+            failed = true;
+        };
+        self.discovery_status_mutex.lock();
+        defer self.discovery_status_mutex.unlock();
+        self.discovery_status = .{
+            .phase = .waiting,
+            .completed_rounds = self.discovery_status.completed_rounds +% 1,
+            .last_finished_at = nowSeconds(),
+            .last_failed = failed,
+        };
     }
 
     const Redial = struct { at_ms: i64, failures: u8 };

@@ -18,7 +18,7 @@ const el = (id) => {
       toggle: (c, on) => (on ? el(id).classes.add(c) : el(id).classes.delete(c)),
       contains: (c) => el(id).classes.has(c),
     },
-    closest: () => null,
+    closest: (selector) => selector === '.table-scroll' ? el(`${id}>>scroll`) : null,
     getBoundingClientRect: () => ({ width: 10, height: 10, right: 10, bottom: 10 }),
     listeners: {},
     addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
@@ -37,7 +37,8 @@ globalThis.document = {
   getElementById: (id) => el(id),
   createElement: () => el(`anon-${byId.size}-${Math.random()}`),
   createElementNS: () => el(`anon-${byId.size}-${Math.random()}`),
-  addEventListener(type, fn) { (docListeners.get(type) || []).push(fn); },
+  addEventListener(type, fn) { docListeners.set(type, [...(docListeners.get(type) || []), fn]); },
+  dispatchEvent(event) { for (const fn of docListeners.get(event.type) || []) fn(event); },
   docListeners,
   createRange: () => ({ selectNodeContents() {} }),
   createEvent: () => ({}),
@@ -59,7 +60,7 @@ globalThis.window = {
 };
 globalThis.history = {
   pushState: () => historyCalls.push('push'),
-  go: (n) => historyCalls.push(`go:${n}`),
+  go: (n) => { historyCalls.push(`go:${n}`); queueMicrotask(() => firePopstate()); },
   state: null,
 };
 globalThis.addEventListener = (type, fn) => windowListeners.set(type, fn);
@@ -71,7 +72,7 @@ globalThis.MutationObserver = class { constructor() {} observe() {} };
 globalThis.ResizeObserver = class { constructor() {} observe() {} };
 globalThis.BarcodeDetector = function BarcodeDetector() {};
 globalThis.getComputedStyle = () => ({ getPropertyValue: () => 'x' });
-globalThis.matchMedia = () => ({ matches: false, addListener() {}, removeListener() {} });
+globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, addListener() {}, removeListener() {} });
 globalThis.getSelection = () => ({ toString: () => '', removeAllRanges() {}, addRange() {} });
 
 const invokeCalls = [];
@@ -81,6 +82,7 @@ async function logInvoke(cmd) {
     case 'app_info': return { zig: 'test', mode: 'test', dev: true };
     case 'node_state': return { running: true, device_id: 'd'.repeat(24) };
     case 'remote_devices': return [];
+    case 'discovery_status': return { phase: 'looking_up', completed_rounds: 0, last_finished_at: 0, last_failed: false };
     case 'shares_local': return [];
     case 'downloads_list': return [];
     case 'downloads_dir': return '/tmp/nf-test';
@@ -110,6 +112,18 @@ test('the real graph boots and the More sheet toggles from its captured wiring',
   assert.equal(byId.get('more-sheet').hidden, false, 'first tap opens the sheet');
   byId.get('bar-more').fire('click');
   assert.equal(byId.get('more-sheet').hidden, true, 'second tap closes it again');
+});
+
+test('Browse switches between the device list and live discovery map', async () => {
+  assert.ok(!bootError, String(bootError?.stack || bootError));
+  el('devices-view-map').fire('click');
+  await Promise.resolve();
+  assert.equal(el('devices-map').hidden, false);
+  assert.equal(el('remote-scroll').hidden, true);
+  assert.match(el('device-map-status').textContent, /Looking for peers/);
+  firePopstate();
+  assert.equal(el('devices-map').hidden, true);
+  assert.equal(el('remote-scroll').hidden, false);
 });
 
 test("Back runs the provider chain through the real modules; one press closes the preview, not the folder", async () => {

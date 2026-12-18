@@ -238,6 +238,10 @@
             <svg viewBox="0 0 24 24"><path d="M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
           </button>
         </div>
+        <div id="devices-views" class="devices-views" role="group" aria-label="Devices view">
+          <button id="devices-view-list" type="button" aria-pressed="true" aria-controls="remote-scroll">List</button>
+          <button id="devices-view-map" type="button" aria-pressed="false" aria-controls="devices-map">Map</button>
+        </div>
         <nav id="crumbs" class="crumbs" hidden></nav>
         <div id="browse-tools" class="browse-tools" hidden></div>
         <p id="remote-empty" class="empty-state">Start the node, then add your other devices under Connect devices.</p>
@@ -245,6 +249,20 @@
           <div id="remote-head" class="table-head" hidden></div>
           <ul id="remote-list" class="list rows"></ul>
         </div>
+        <section id="devices-map" class="table-scroll" aria-label="Device map" hidden>
+          <div class="device-map-summary">
+            <p id="device-map-status" role="status">Checking discovery status…</p>
+            <p id="device-map-round"></p>
+          </div>
+          <div class="device-map-graph" aria-label="Devices reachable from this device">
+            <div class="device-map-local"><span class="device-map-light"></span>This device</div>
+            <ul id="device-map-peers" aria-label="Reachable devices"></ul>
+            <p id="device-map-empty" class="supporting" hidden>No other devices reachable yet.</p>
+          </div>
+          <h3 class="device-map-heading">Recent reachability changes</h3>
+          <p id="device-map-activity-empty" class="supporting small">Changes will appear here as devices become reachable or go away.</p>
+          <ol id="device-map-activity" aria-live="polite" aria-relevant="additions"></ol>
+        </section>
       </section>
 
       <!-- Swarm folder: one folder every device reads and writes -->
