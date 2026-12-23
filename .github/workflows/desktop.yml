@@ -66,7 +66,7 @@ jobs:
           test -f "$HOME/.local/share/applications/com.foreachdeveloper.nomadfs.desktop"
           "$HOME/.local/bin/nomadfs" --version
   macos:
-    runs-on: macos-latest
+    runs-on: [self-hosted, m1-pantacor]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -111,6 +111,10 @@ jobs:
         env:
           ORIEL_MACOS_SIGN_IDENTITY: ${{ secrets.NOMADFS_MACOS_SIGN_IDENTITY }}
         run: zig build package -Doptimize=ReleaseSafe
+      # The runner is a long-lived Mac: never leave the identity behind.
+      - name: Remove the signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
       - name: Check the app
         working-directory: nomadfs-gui
         run: |

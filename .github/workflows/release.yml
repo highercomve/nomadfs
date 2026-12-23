@@ -219,7 +219,7 @@ jobs:
 
   macos:
     needs: version
-    runs-on: macos-latest
+    runs-on: [self-hosted, m1-pantacor]
     env:
       V: ${{ needs.version.outputs.version }}
     steps:
