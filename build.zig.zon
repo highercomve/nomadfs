@@ -40,8 +40,8 @@
         // The heap (src/heap.zig). The app builds the core with the zigward
         // Oriel brings instead, so its process has one.
         .zigward = .{
-            .url = "git+https://github.com/highercomve/zigward?ref=v0.1.3#d877548f01ba370765ddb6a9d598a0cae737386c",
-            .hash = "zigward-0.1.3-IGAKLSW8AQCYq5B4nWmcn_F1J9rlO3OhzWm0whsBE0Rr",
+            .url = "git+https://github.com/highercomve/zigward?ref=v0.1.5#92ace0998b4eb6feb76036f8c908032b1183a978",
+            .hash = "zigward-0.1.5-IGAKLfx6AgAqpisJapaGhI8SziXijkyuqlXMBjJriiBF",
         },
         // `nomadfs --upgrade`: Oriel's self-updater engine (its
         // `oriel_updater` module only). zig build --fork=../oriel builds
