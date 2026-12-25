@@ -49,6 +49,7 @@ pub fn build(b: *std.Build) void {
     });
 
     addCodec(b, mod);
+    addHeap(b, mod, target, optimize);
 
     if (target.result.os.tag == .windows) {
         // GetAdaptersAddresses: this device's addresses (net/local_addrs.zig).
@@ -127,6 +128,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     addCodec(b, lib_mod);
+    addHeap(b, lib_mod, target, optimize);
     const lib = b.addLibrary(.{
         .name = "nomadfs",
         .root_module = lib_mod,
@@ -271,7 +273,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "net", .paths = &.{"src/net"} },
             .{ .name = "identity", .paths = &.{"src/device"} },
             .{ .name = "storage", .paths = &.{"src/storage"} },
-            .{ .name = "base", .paths = &.{ "src/config.zig", "src/config_file.zig", "src/env.zig", "src/sync.zig", "src/errors.zig", "src/metrics.zig", "src/net/id.zig" } },
+            .{ .name = "base", .paths = &.{ "src/config.zig", "src/config_file.zig", "src/env.zig", "src/heap.zig", "src/sync.zig", "src/errors.zig", "src/metrics.zig", "src/net/id.zig" } },
         },
         .forbid = &.{
             .{ .from = "fs", .to = "net", .reason = "fs reaches the network through cluster" },
@@ -280,6 +282,14 @@ pub fn build(b: *std.Build) void {
             .{ .from = "codec", .to = "net", .reason = "codec is bytes in, bytes out: it knows no peers" },
         },
     });
+}
+
+/// The allocator behind src/heap.zig, on the targets where that file picks
+/// it: 64-bit, except Android.
+fn addHeap(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    if (target.result.abi.isAndroid() or target.result.ptrBitWidth() != 64) return;
+    const zigward = b.dependency("zigward", .{ .target = target, .optimize = optimize });
+    module.addImport("zigward", zigward.module("zigward"));
 }
 
 /// The codec layer's C side (src/codec): the vendored stb image headers,

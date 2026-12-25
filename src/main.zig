@@ -39,10 +39,7 @@ const Options = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
-    // A long-running node: outside Debug, the general-purpose allocator.
-    // (Static ReleaseSafe builds would otherwise get std's DebugAllocator,
-    // which records a stack trace for every allocation.)
-    const allocator = if (@import("builtin").mode == .Debug) init.gpa else std.heap.smp_allocator;
+    const allocator = nomadfs.heap.forMain(init.gpa);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     if (args.len >= 2 and std.mem.eql(u8, args[1], "webdav-login")) {

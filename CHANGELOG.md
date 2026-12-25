@@ -3,6 +3,16 @@
 All notable changes to NomadFS. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0, a minor version may break compatibility.
 
+## Unreleased
+
+### Changed
+
+- NomadFS now allocates its memory with [zigward](https://github.com/highercomve/zigward) on Linux,
+  Windows, macOS and iOS: the command line node, the app and the mobile library. A double free, a
+  write past the end of a buffer and most writes to freed memory now stop the program with a
+  message instead of silently damaging its data. Android keeps the system's allocator.
+- Uses Oriel 0.22.2.
+
 ## 0.8.3 - 2026-12-14
 
 Devices on 0.4.0 and later work together. You can now download a whole folder, with everything

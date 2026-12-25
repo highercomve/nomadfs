@@ -9,6 +9,7 @@ const fetcher_mod = @import("../cluster/fetcher.zig");
 const NodeID = @import("../net/id.zig").NodeID;
 const storage = @import("../storage/mod.zig");
 const sync = @import("../sync.zig");
+const heap = @import("../heap.zig");
 const tree = @import("tree.zig");
 const readahead_mod = @import("readahead.zig");
 const device_trust = @import("../device/trust.zig");
@@ -216,7 +217,7 @@ pub fn devices(
     const peers = try knownPeers(block_manager, allocator);
     defer allocator.free(peers);
 
-    const probe_alloc = std.heap.smp_allocator;
+    const probe_alloc = heap.gpa;
     const probed = try sharesOfAll(probe_alloc, block_manager, peers);
     defer {
         for (probed) |p| if (p.shares) |sh| sh.deinit(probe_alloc);

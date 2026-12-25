@@ -11,7 +11,7 @@ const nomadfs = @import("nomadfs");
 const commands = @import("commands.zig");
 const rules = @import("download_rules.zig");
 
-const gpa = std.heap.smp_allocator;
+const gpa = nomadfs.heap.gpa;
 const FileSource = nomadfs.Node.FileSource;
 const FolderSource = nomadfs.Node.FolderSource;
 const Item = rules.Item;

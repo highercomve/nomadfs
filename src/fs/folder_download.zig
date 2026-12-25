@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const heap = @import("../heap.zig");
 const tree = @import("tree.zig");
 const SwarmFolder = @import("swarm.zig").SwarmFolder;
 const codec = @import("../storage/mod.zig").dag.codec;
@@ -85,7 +86,7 @@ pub fn walkSwarm(arena: std.mem.Allocator, swarm: *SwarmFolder, dir: []const u8)
 
 pub fn walkSwarmCancelable(arena: std.mem.Allocator, swarm: *SwarmFolder, dir: []const u8, cancel: Cancel) !Walk {
     if (dir.len != 0) try validatePathForOs(dir, true, null);
-    var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var scratch = std.heap.ArenaAllocator.init(heap.gpa);
     defer scratch.deinit();
     const items = try swarm.listDownloadUnder(scratch.allocator(), dir, max_files + max_dirs);
     const prefix_len = if (dir.len == 0) 0 else dir.len + 1;
@@ -129,7 +130,7 @@ pub fn walkShareCancelable(arena: std.mem.Allocator, loader: tree.Loader, root_d
 
 fn walkShareWithLimits(arena: std.mem.Allocator, loader: tree.Loader, root_dir_cid: tree.Cid, cancel: Cancel, os: std.Target.Os.Tag, path_budget: usize) !Walk {
     const Dir = struct { cid: tree.Cid, path: []const u8, depth: usize };
-    const scratch = std.heap.smp_allocator;
+    const scratch = heap.gpa;
     var pending: std.ArrayList(Dir) = .empty;
     defer pending.deinit(scratch);
     try pending.append(scratch, .{ .cid = root_dir_cid, .path = "", .depth = 0 });

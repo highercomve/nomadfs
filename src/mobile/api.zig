@@ -14,7 +14,6 @@
 //! - config paths, file paths and CID strings follow the CLI semantics.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const nomadfs = @import("../root.zig");
 const sync = nomadfs.sync;
 
@@ -74,10 +73,7 @@ fn mapError(err: anyerror) c_int {
     };
 }
 
-const allocator: std.mem.Allocator = if (builtin.link_libc)
-    std.heap.c_allocator
-else
-    std.heap.smp_allocator;
+const allocator = nomadfs.heap.gpa;
 
 /// Wraps a Node so FFI callers cannot misuse it: one mutex per handle,
 /// explicit lifetime, and no Zig API types in exported signatures.

@@ -12,7 +12,7 @@ pub const available = oriel.tray.available;
 var tray: if (available) ?*oriel.tray.Tray else void = if (available) null else {};
 var busy: std.atomic.Value(bool) = .init(false);
 
-const gpa = std.heap.smp_allocator;
+const gpa = @import("nomadfs").heap.gpa;
 
 pub fn setup() !void {
     if (!available) return;

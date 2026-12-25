@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const heap = @import("../heap.zig");
 
 /// The most bytes a frame may be: ffmpeg's output is cut off there.
 pub const max_frame_len = 256 * 1024;
@@ -110,7 +111,7 @@ fn search() void {
 
 /// Whether `candidate -hide_banner -version` exits 0 in time.
 fn runs(candidate: []const u8) bool {
-    const gpa = std.heap.smp_allocator;
+    const gpa = heap.gpa;
     var threaded = std.Io.Threaded.init(gpa, .{ .environ = processEnviron() });
     defer threaded.deinit();
     const io = threaded.io();

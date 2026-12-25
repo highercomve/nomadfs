@@ -46,6 +46,8 @@ comptime {
 pub const cluster = @import("cluster/mod.zig");
 pub const sync = @import("sync.zig");
 pub const env = @import("env.zig");
+/// The allocator every front end uses (zigward, where it runs).
+pub const heap = @import("heap.zig");
 
 pub const Node = @import("node.zig").Node;
 pub const InfoProvider = @import("node.zig").InfoProvider;
@@ -99,6 +101,7 @@ test {
         @import("device/trust.zig"),
         @import("env.zig"),
         @import("errors.zig"),
+        @import("heap.zig"),
         @import("fs/filestore.zig"),
         @import("fs/backup_import.zig"),
         @import("fs/inspect.zig"),

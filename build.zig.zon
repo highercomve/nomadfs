@@ -37,12 +37,18 @@
             .url = "git+https://github.com/highercomve/zigatlas.git?ref=v0.1.0#cdc7a116886946fb399bb3937497eb7519d5927f",
             .hash = "zigatlas-0.1.0-zbV5qzaiAgCJtloEGjUzhQbkQPCetuwYa1Cc-MvrgGlH",
         },
+        // The heap (src/heap.zig). The app builds the core with the zigward
+        // Oriel brings instead, so its process has one.
+        .zigward = .{
+            .url = "git+https://github.com/highercomve/zigward?ref=v0.1.3#d877548f01ba370765ddb6a9d598a0cae737386c",
+            .hash = "zigward-0.1.3-IGAKLSW8AQCYq5B4nWmcn_F1J9rlO3OhzWm0whsBE0Rr",
+        },
         // `nomadfs --upgrade`: Oriel's self-updater engine (its
         // `oriel_updater` module only). zig build --fork=../oriel builds
         // against a local checkout.
         .oriel = .{
-            .url = "https://github.com/highercomve/Oriel/archive/refs/tags/v0.20.20.tar.gz",
-            .hash = "oriel-0.20.20-K1NO5cJjAQGOo-6YNY7OaMPZvZ850lxqc8hsEXGitypP",
+            .url = "https://github.com/highercomve/Oriel/archive/refs/tags/v0.22.2.tar.gz",
+            .hash = "oriel-0.22.2-K1NO5eSNBgF9qD6NHQQpzo3lBefudELkBx-sBoFvTL-N",
         },
         // See `zig fetch --save <url>` for a command-line interface for adding dependencies.
         //.example = .{

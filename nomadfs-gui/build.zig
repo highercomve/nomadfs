@@ -59,6 +59,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     addCodec(b, nomadfs_mod);
+    // The core's heap (src/heap.zig) is Oriel's own zigward: one heap in the
+    // process. Not there on Android, nor on the first pass, while Zig still
+    // fetches Oriel's lazy dependencies.
+    if (dep.module("oriel").import_table.get("zigward")) |zigward| nomadfs_mod.addImport("zigward", zigward);
 
     const app = oriel.addApp(b, dep, .{
         .name = "nomadfs-gui",

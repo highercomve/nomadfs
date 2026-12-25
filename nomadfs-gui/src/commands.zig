@@ -1700,7 +1700,7 @@ fn mountWebDav(path: []const u8) !void {
         defer g_mutex.unlock();
         if (g_webdav != null or g_webdav_busy) return error.AlreadyMounted;
         const handle = g_node orelse return error.NotRunning;
-        const m = try handle.node.startWebDav(std.heap.page_allocator, 0, null);
+        const m = try handle.node.startWebDav(nomadfs.heap.gpa, 0, null);
         g_webdav = m;
         g_webdav_busy = true;
         g_webdav_abandoned = false;
@@ -1734,10 +1734,10 @@ fn mountWebDav(path: []const u8) !void {
 /// on failure. Caller holds g_mutex.
 fn startMountJob(handle: *mobile.NodeHandle, mount_path: []const u8) !*MountJob {
     const path = try setMountPath(mount_path);
-    const job = try std.heap.page_allocator.create(MountJob);
-    errdefer std.heap.page_allocator.destroy(job);
+    const job = try nomadfs.heap.gpa.create(MountJob);
+    errdefer nomadfs.heap.gpa.destroy(job);
     job.* = .{
-        .mount = if (can_mount) try handle.node.newMount(std.heap.page_allocator) else undefined,
+        .mount = if (can_mount) try handle.node.newMount(nomadfs.heap.gpa) else undefined,
         .thread = undefined,
         .path = path,
     };
@@ -1833,7 +1833,7 @@ fn reapMountLocked() void {
 fn freeMountJob(job: *MountJob) void {
     g_mount_active.store(false, .release);
     if (can_mount) job.mount.deinit();
-    std.heap.page_allocator.destroy(job);
+    nomadfs.heap.gpa.destroy(job);
 }
 
 pub const OpenPathArgs = struct { path: []const u8 };
@@ -2006,7 +2006,7 @@ var g_rotation: nomadfs.key_rotation.Adopter = .{ .restart = .{ .restartFn = res
 
 fn restartNode(_: ?*anyopaque, config_path: []const u8) void {
     nodeClose();
-    nodeOpen(std.heap.page_allocator, .{ .config_path = config_path }) catch |err|
+    nodeOpen(nomadfs.heap.gpa, .{ .config_path = config_path }) catch |err|
         std.debug.print("rotation: restart failed: {any}\n", .{err});
 }
 
@@ -2391,7 +2391,7 @@ fn dirUsage(path: []const u8, size: *u64, files: *u64) void {
     const io = std.Io.Threaded.global_single_threaded.io();
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return;
     defer dir.close(io);
-    var walker = dir.walk(std.heap.page_allocator) catch return;
+    var walker = dir.walk(nomadfs.heap.gpa) catch return;
     defer walker.deinit();
     var seen: u64 = 0;
     while (walker.next(io) catch null) |entry| {

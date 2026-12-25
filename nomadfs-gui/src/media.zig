@@ -25,7 +25,7 @@ const commands = @import("commands.zig");
 const downloads = @import("downloads.zig");
 
 const is_android = builtin.abi.isAndroid();
-const gpa = std.heap.smp_allocator;
+const gpa = nomadfs.heap.gpa;
 
 var g_mutex: nomadfs.sync.Mutex = .{};
 var g_started = false;

@@ -670,7 +670,11 @@ pub fn main(init: std.process.Init) !u8 {
     commands.before_node_close = stopLongWork;
     commands.after_node_open = notes_events.subscribe;
     commands.open_folder = openFolder;
-    return oriel.main(init, .{ .commands = Commands, .events = Events }, .{
+    // What Oriel allocates for the commands comes from the same heap as the
+    // rest, not from libc's.
+    var app_init = init;
+    app_init.gpa = nomadfs.heap.forMain(init.gpa);
+    return oriel.main(app_init, .{ .commands = Commands, .events = Events }, .{
         .app = app.build,
         // With a tray, closing the window hides it; Quit is in the tray.
         // Android: swiping it away from Recents hides it too, so running
