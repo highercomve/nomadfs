@@ -15,12 +15,23 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const root = @import("root");
 
 /// Whether `gpa` is zigward. build.zig adds the import by the same rule.
 pub const checked = !builtin.abi.isAndroid() and @bitSizeOf(usize) == 64;
 
+/// Whether the heap remembers where each allocation was made, to list leaks.
+/// Slow, so only the program of `zig build leak-check` asks for it, in its
+/// root file (src/leak_check.zig). There is no build option: what gets
+/// released can't have it.
+pub const tracks_leaks = checked and @hasDecl(root, "track_leaks") and root.track_leaks;
+
+/// zigward as configured here. In the app its version is Oriel's, which may
+/// not know `track_leaks`: name the option only where it is wanted.
+const Heap = if (tracks_leaks) @import("zigward").Ward(.{ .track_leaks = true }) else @import("zigward").Ward(.{});
+
 pub const gpa: std.mem.Allocator = if (checked)
-    @import("zigward").Ward(.{}).allocator
+    Heap.allocator
 else if (builtin.link_libc)
     std.heap.c_allocator
 else
@@ -29,7 +40,21 @@ else
 /// The allocator for a program's main: `gpa`, except in Debug builds, where
 /// std's own debug allocator (`init.gpa`) also lists leaks on exit.
 pub fn forMain(init_gpa: std.mem.Allocator) std.mem.Allocator {
-    return if (builtin.mode == .Debug) init_gpa else gpa;
+    return if (builtin.mode == .Debug and !tracks_leaks) init_gpa else gpa;
+}
+
+/// How many allocations are live; 0 without `tracks_leaks`.
+pub fn liveCount() usize {
+    if (comptime !tracks_leaks) return 0;
+    const s = Heap.stats();
+    return s.live + s.huge;
+}
+
+/// Prints where everything still allocated was allocated, and returns how
+/// many allocations that is; 0 without `tracks_leaks`.
+pub fn reportLeaks() usize {
+    if (comptime !tracks_leaks) return 0;
+    return Heap.reportLeaks();
 }
 
 test "heap: allocates, grows and frees across threads" {

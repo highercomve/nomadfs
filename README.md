@@ -187,6 +187,9 @@ zig build
 
 # Run unit tests
 zig build test
+
+# Run real nodes and fail on any memory leak (about a minute)
+zig build leak-check
 ```
 
 ### Install from source (Linux)

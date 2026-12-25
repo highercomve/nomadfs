@@ -256,12 +256,14 @@ pub fn build(b: *std.Build) void {
     const test_int_step = b.step("test-int", "Run integration tests");
     test_int_step.dependOn(&run_integration_tests.step);
 
+    addLeakCheck(b, mod, exe, target);
+
     // zig build atlas: writes zig-out/atlas (ATLAS.md, api.md, atlas.json,
     // deps.mmd, files.dot). `zig build atlas -- --check` fails on layer breaks.
     _ = zigatlas.addAtlasStep(b, .{
         .roots = &.{ "src", "nomadfs-gui/src" },
         .layers = &.{
-            .{ .name = "frontend", .paths = &.{ "src/main.zig", "src/swarm_cli.zig", "src/mobile", "nomadfs-gui/src" }, .thin = true },
+            .{ .name = "frontend", .paths = &.{ "src/main.zig", "src/leak_check.zig", "src/swarm_cli.zig", "src/mobile", "nomadfs-gui/src" }, .thin = true },
             .{ .name = "node", .paths = &.{ "src/root.zig", "src/node.zig", "src/settings.zig", "src/key_rotation.zig", "src/node_info.zig", "src/webdav.zig", "src/webdav", "src/webdav_mount.zig", "src/swarm_api.zig" } },
             .{ .name = "fs", .paths = &.{"src/fs"} },
             // Pictures to thumbnails: std and the vendored stb only.
@@ -282,6 +284,31 @@ pub fn build(b: *std.Build) void {
             .{ .from = "codec", .to = "net", .reason = "codec is bytes in, bytes out: it knows no peers" },
         },
     });
+}
+
+/// zig build leak-check: the command line node on a heap that remembers where
+/// each allocation was made (src/leak_check.zig), put through real work by
+/// scripts/leak-check.sh. The program is never installed: it is slow.
+fn addLeakCheck(b: *std.Build, mod: *std.Build.Module, exe: *std.Build.Step.Compile, target: std.Build.ResolvedTarget) void {
+    const program = b.addExecutable(.{
+        .name = "nomadfs-leak-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/leak_check.zig"),
+            .target = target,
+            .optimize = .Debug,
+            .imports = &.{
+                .{ .name = "nomadfs", .module = mod },
+                .{ .name = "oriel_updater", .module = exe.root_module.import_table.get("oriel_updater").? },
+            },
+        }),
+    });
+    const run = b.addSystemCommand(&.{"bash"});
+    run.addFileArg(b.path("scripts/leak-check.sh"));
+    run.addArtifactArg(program);
+    // It runs real nodes: a result from before says nothing.
+    run.has_side_effects = true;
+    const step = b.step("leak-check", "Run real nodes and fail on any leak (Linux, macOS; needs curl)");
+    step.dependOn(&run.step);
 }
 
 /// The allocator behind src/heap.zig, on the targets where that file picks

@@ -12,6 +12,7 @@ separate harnesses for the mobile bindings.
 | `zig build test-mod` | `test` blocks reachable from `src/root.zig` (the `nomadfs` module) |
 | `zig build test-exe` | `test` blocks reachable from `src/main.zig` |
 | `zig build test-int` | `tests/runner.zig` (integration suite) |
+| `zig build leak-check` | Real nodes on a heap that lists leaks (not part of `test`; about a minute) |
 
 The steps are chained on purpose (`run_exe_tests` depends on
 `run_mod_tests`, integration on both): several tests bind real TCP ports on
@@ -43,6 +44,25 @@ modules nothing else imports yet, such as `cluster/vectors.zig` and
 - `net/transport/noise.zig`: key files are `0600` and never overwritten.
 
 Tests use `std.testing.allocator`, which fails a test on any leak.
+
+### Leaks in a whole node
+
+`zig build leak-check` builds the CLI node with `src/leak_check.zig` as its
+root, whose heap (`src/heap.zig`, zigward's `track_leaks`) remembers where each
+allocation was made, and runs `scripts/leak-check.sh` with it on Linux or macOS:
+
+- **steady**: one node writes, reads and deletes the same file 600 times over
+  WebDAV. The live allocations must not grow between round 100 and round 600,
+  which finds memory that piles up but is freed on exit.
+- **pair**: two trusted nodes share files; one writes over WebDAV, the other
+  reads, moves and deletes through FUSE.
+
+Each node then stops and must have freed everything; otherwise the step fails
+and prints the stack of every place that leaked. Memory from C code (stb) and
+commands that end with `std.process.exit` aren't covered.
+
+Tracking is slow, so nothing that ships has it: only that root file turns it
+on, the program is never installed, and there is no build option for it.
 
 ## 3. Integration Suite (`tests/`)
 
