@@ -56,6 +56,10 @@ In the app, **Browse** lists every reachable device; pick one to walk its
 shares with breadcrumbs. On wide windows the reachable devices are also listed
 in the drawer.
 
+**Map**, next to **List**, draws the reachable devices around this one instead,
+says what the search for devices is doing, and logs each device as it becomes
+reachable or goes away. Pick a device there to open its shares.
+
 The **ⓘ** next to a device asks it about itself: its NomadFS version, how long
 it has run, the free space on its disk and what NomadFS uses there, and a
 health check (disk space, folders it can't read, connections, the swarm

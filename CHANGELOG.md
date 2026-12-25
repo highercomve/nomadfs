@@ -3,7 +3,16 @@
 All notable changes to NomadFS. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0, a minor version may break compatibility.
 
-## Unreleased
+## 0.8.4 - 2026-12-25
+
+Devices on 0.4.0 and later work together. The Browse page can now draw your devices as a live map,
+and on macOS the mount and WebDAV work again.
+
+### Added
+
+- **Map** on the Browse page, next to **List**: the devices this one can reach, what the search for
+  devices is doing right now, and a log of devices as they become reachable or go away. Pick a
+  device on the map to open its shares.
 
 ### Changed
 
@@ -12,6 +21,12 @@ before 1.0, a minor version may break compatibility.
   write past the end of a buffer and most writes to freed memory now stop the program with a
   message instead of silently damaging its data. Android keeps the system's allocator.
 - Uses Oriel 0.22.2.
+
+### Fixed
+
+- macOS: `--mount`, the app's **Mount** page and WebDAV failed with `SystemResources` since 0.8.2.
+- The device list no longer goes back to an older state when a slow reply arrives after a newer
+  one, and it is cleared when the node stops or restarts.
 
 ## 0.8.3 - 2026-12-14
 
