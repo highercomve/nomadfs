@@ -330,11 +330,14 @@ pub fn listenLoopbackExclusive(port: u16) !Server {
         const io = std.Io.Threaded.global_single_threaded.io();
         return .{ .inner = try address.ip.listen(io, .{}) };
     }
-    const flags = std.posix.SOCK.STREAM | if (@hasDecl(std.posix.SOCK, "CLOEXEC")) std.posix.SOCK.CLOEXEC else 0;
+    // On Darwin std's SOCK.CLOEXEC is a stand-in for its own wrappers: the
+    // kernel refuses a socket asked for with it.
+    const socket_cloexec = !builtin.os.tag.isDarwin();
+    const flags = std.posix.SOCK.STREAM | if (socket_cloexec) std.posix.SOCK.CLOEXEC else 0;
     const fd = std.c.socket(std.posix.AF.INET, flags, std.posix.IPPROTO.TCP);
     if (fd < 0) return error.SystemResources;
     errdefer _ = std.c.close(fd);
-    if (!@hasDecl(std.posix.SOCK, "CLOEXEC")) {
+    if (!socket_cloexec) {
         if (std.c.fcntl(fd, std.posix.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC)) < 0) return error.SystemResources;
     }
     const one: c_int = 1;
@@ -557,5 +560,7 @@ test "interrupt ends a blocked accept before the listener closes" {
     // Joined with the socket still open: nothing was closed under accept.
     try std.testing.expect(loop.ended.load(.acquire));
     loop.server.close();
-    try std.testing.expectError(error.ConnectionRefused, tcpConnectToAddress(Address.initIp4(.{ 127, 0, 0, 1 }, port)));
+    // Zig 0.16 has no name for a refused connection on Windows.
+    const refused = if (builtin.os.tag == .windows) error.Unexpected else error.ConnectionRefused;
+    try std.testing.expectError(refused, tcpConnectToAddress(Address.initIp4(.{ 127, 0, 0, 1 }, port)));
 }
