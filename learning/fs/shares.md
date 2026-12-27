@@ -66,29 +66,34 @@ directory (`tree.decodeListing`).
   sockets and other special files; names that fail `codec.isValidName` (empty, `.`/`..`, containing
   `/`, `\` or NUL, longer than 255 bytes); entries that can't be read (logged as
   `share: skipping …`); and subtrees deeper than `max_depth` = **32**.
-- **Reuse:** the scanner remembers each file's size, mtime (ns), CID and leaf locations. A file whose
-  size, mtime, ctime and inode match the previous scan is not read again. Files no longer found under a share
-  are forgotten at the end of its scan.
+- **Reuse:** the index keeps, per file, a hash of what the file system says of it (size, mtime,
+  ctime, inode), its CID and where its leaves sit. A file whose hash matches the previous scan is not
+  read again. Files no longer found under a share are forgotten at the end of its scan.
 - **One set of buffers:** the chunker's buffer and the leaf buffer (`DagBuilder.Scratch`, 1 MiB
   each) are allocated once per `Scanner` and reused for every file. Allocating them per file made
   small files cost about 1 ms each (15 ms on a Rockchip RK3399), 70 times the hashing itself.
 
 ### The scan cache (`src/fs/scan_cache.zig`)
 
-What the scanner remembers is also kept on disk, in `scan-cache` in the store directory, so a
-restart doesn't re-read every shared file. It is an append-only log after a header:
+What the scanner remembers is also kept on disk, in one `scan-cache-<16 hex digits>` file per shared
+folder in the store directory, so a restart doesn't re-read every shared file. It is an append-only
+log after a header:
 
 ```
-put:  [u8 1][u16 path_len][path][u64 size][i64 mtime_ns][i64 ctime_ns][u64 inode][cid: 32]
-drop: [u8 2][u16 path_len][path]
+folder: [u8 3][u16 len][path below the shared folder][sum]   the records after it are of files in there
+put:    [u8 1][u8 len][name][u64 stat hash][u32 whole][cid: 32][sum]
+drop:   [u8 2][u8 len][name][sum]
 ```
 
-The last record for a path wins; a torn record at the end (a crash mid-write) is ignored and
-overwritten; the file is rewritten without stale records once they outnumber the live ones. New
-records are written at every progress report and at the end of each scan.
+`whole` is the file's length if it is one chunk, else 0; `sum` is a checksum of the record and of the
+folder it is in. The last record for a file wins; a torn record at the end (a crash mid-write) is
+ignored and overwritten, and a file whose record has a wrong checksum is hashed again; the log is
+rewritten without stale records once they outnumber the live ones. Up to 0.8.4 all folders shared one
+`scan-cache` file: the first scan of each folder takes over what it says, and it is deleted once every
+share has its own.
 
 Leaves are not recorded: a file's parent blocks are already in the store and list them. When a
-cached file is needed, `Scanner.leavesFromStore` walks them with `StorageEngine.getLocal` (the
+cached file is needed, `Scanner.keepParents` walks them with `StorageEngine.getLocal` (the
 store's own block files only, never a shared file). A balanced DAG keeps every leaf at one depth,
 so the first child of a parent tells whether its links are leaves (not stored) or more parents. A
 file with one leaf has no parent: its root is that leaf.
@@ -103,11 +108,13 @@ where each leaf's bytes sit.
 
 ```zig
 pub const Leaf = struct { cid: Cid, offset: u64, len: u32 };
-// Table: file index -> absolute path, and CID -> { file, offset, len }
 ```
 
-Only parent and dir blocks are written to the store. After a scan, the share's `Table` replaces the
-old one in the `Filestore` (`replace`), so readers never see a half-built table.
+Only parent and dir blocks are written to the store. What the scan learns goes into the share's
+`FileIndex` (`src/fs/file_index.zig`): folders, files and chunks as small fixed-size records in pages
+that never move, each name kept once without its path, found through hash chains that grow a bucket
+at a time. One scanner thread changes it, a short locked step at a time, so readers can look blocks up
+during a scan. A path is only put together when a file is opened.
 
 The filestore plugs into the engine through `StorageEngine.External { getFn, hasFn }`
 (`src/storage/engine.zig`): when `get` finds no block file for a CID it asks the filestore, which

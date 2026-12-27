@@ -87,7 +87,7 @@ same `swarm_key` and each other's address in `bootstrap_peers`.
    run, mode `0600`), and its reaper thread.
 2. `StorageEngine` at `storage_path`, if `enabled`.
 3. The DHT node; with storage, the `ShareIndex` (registers each `share`,
-   rescans every 30 s) and the `SwarmFolder` (sync every 10 s, plus the
+   rescans every 30 s, less often when a scan takes long) and the `SwarmFolder` (sync every 10 s, plus the
    backup loop if `swarm_backup`).
 4. `BlockManager`, the (unused) hash ring, the device identity
    (`device.key`) and trust store, and the device authenticator.

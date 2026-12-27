@@ -79,7 +79,7 @@ and cached, so the tree you walked once can be walked again offline.
 # [Scans and changes]($heading.id('scans'))
 
 A shared folder is scanned into this tree when it is shared and again every
-30 seconds. A file whose size and modification time match the last scan is
+30 seconds (less often when looking through it takes long). A file whose size and modification time match the last scan is
 not read again; its CID is reused. When something changes, only the blocks
 on the path from that file up to the top are new: its leaves (only the
 chunks that changed), its parents, and the directory blocks above it. The

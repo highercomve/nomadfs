@@ -3,7 +3,10 @@
 All notable changes to NomadFS. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0, a minor version may break compatibility.
 
-## Unreleased
+## 0.8.5 - 2026-12-27
+
+Devices on 0.4.0 and later work together. Your devices find each other again in about a second,
+big shared folders need a fraction of the memory and CPU, and a phone in the background rests.
 
 ### Changed
 

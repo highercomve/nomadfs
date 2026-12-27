@@ -22,7 +22,7 @@ time, and what they mean in practice.
 | Read cache | `cache_mb`, default 2048 MiB, LRU by mtime, evicts to 90 % | `src/storage/engine.zig` |
 | Idle connection reaped after | 5 min (checked every 10 s) | `src/net/transport/manager.zig` |
 | K-bucket size / lookup parallelism | K = 20 / α = 3 | `src/net/discovery/kbucket.zig`, `lookup.zig` |
-| Share rescan | every 30 s; unchanged size+mtime skipped | `src/fs/shares.zig`, `scan.zig` |
+| Share rescan | every 30 s, longer (10 min at most) when a scan takes long; unchanged size+mtime skipped | `src/fs/shares.zig`, `scan.zig` |
 | Swarm manifest sync / backup round | every 10 s | `src/fs/swarm.zig` |
 | Swarm manifest tombstone horizon | 90 days (7,776,000 s) | `src/fs/manifest.zig` `pruneTombstones` |
 | Swarm manifest from a peer | ≤ 100,000 entries | `src/fs/manifest.zig` |

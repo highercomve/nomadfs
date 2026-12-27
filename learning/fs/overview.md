@@ -16,9 +16,10 @@ code-level companion: files, types and functions.
 
 | File | Role |
 | :--- | :--- |
-| `shares.zig` | `ShareIndex`: the folders this device shares, rescanned every 30 s. Answers `GET_SHARES`. |
+| `shares.zig` | `ShareIndex`: the folders this device shares, rescanned every 30 s, less often when a scan takes long. Answers `GET_SHARES`. |
 | `scan.zig` | `Scanner`: turns a local folder into a Merkle tree (file DAGs + dir blocks). |
 | `scan_cache.zig` | `ScanCache`: what the scanner learned about each file, kept on disk across restarts. |
+| `file_index.zig` | `FileIndex`: the folders, files and chunks of one share, in few bytes each. |
 | `filestore.zig` | `Filestore`: serves shared files' leaf blocks from the files themselves. |
 | `tree.zig` | `Loader`, `listDir`, `resolve`, `readAt`: reads a tree one block at a time. |
 | `remote.zig` | `readShareAt`, `Remote`, `MultiRemote`: name a file's likely holders and hand each block to the cluster layer's fetcher; `Remote.shares` (`GET_SHARES`). |

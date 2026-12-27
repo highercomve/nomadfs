@@ -7,6 +7,63 @@
 .custom = { "label": "changelog" },
 ---
 
+# 0.8.5 - 2026-12-27
+
+Devices on 0.4.0 and later work together. Your devices find each other again in about a second,
+big shared folders need a fraction of the memory and CPU, and a phone in the background rests.
+
+## Changed
+
+- Devices come back in touch much faster after a start or a network change. Known devices are dialed
+  at the same time instead of one after another, all of a device's addresses race each other, and a
+  bootstrap peer that is down no longer holds up the rest. In a simulated swarm of 15 devices, 7 of
+  them gone, reconnecting went from 37 s to under 1 s on the same network, and from 51 s to about 2 s
+  through a relay. On macOS and Windows a device's own addresses are still tried one after another.
+- Changing networks (Wi-Fi to mobile data, another Wi-Fi) is noticed within a second on Linux and
+  Android, when the IPv4 address changes; the dead connections used to linger for up to a minute.
+- The Android app starts its node before counting the phone's photo folders.
+- Looking for new devices no longer waits for the ones that don't answer.
+- An idle node with a big shared folder uses far less CPU and no longer writes to the disk: folders
+  that didn't change are not stored again, and the pause between two looks at the shared folders grows
+  with how long one takes (30 seconds as before for most, a few minutes for a million files, 10
+  minutes at most). Changes in such a folder show up that much later on other devices.
+- **Map** on the Browse page shows your paired devices at once, as *checking*, *connected* or
+  *offline* with when they were last seen, instead of only the reachable ones.
+- A node with a big shared folder is reachable seconds sooner after a start: its index is loaded once
+  the node is up.
+- Deleted files' blocks are collected after a file was deleted or replaced, not after every change,
+  and at most a twentieth of the time. Freed space can take a few hours to come back on a device
+  with a very large store.
+- Android: with the app in the background, the phone rests. It looks for devices every two minutes
+  instead of every 30 seconds, and the other devices, told at once, contact it that rarely too. It
+  still answers right away. A phone that vanishes meanwhile shows as offline after up to 2.5 minutes.
+  Changes in the swarm folder made on another device still reach it at once.
+- Sharing a folder in the app answers at once; its files are listed when they have been looked at.
+- The index of a shared folder takes about a seventh of the memory it did, and looking whether anything
+  changed about half the CPU: with 300,000 files, 37 MB instead of 270 MB. Its scan cache on disk is a
+  third of the size; the old one is taken over, nothing is hashed again.
+- Background threads sleep until there is something to do instead of looking several times a second.
+- The app no longer waits for a file being added, a sync or a large folder change before it answers
+  anything else.
+
+## Fixed
+
+- The Browse page never stopped painting while devices were connected, at 12 % of a core on a desktop:
+  the pulse on a device's icon started over with every check. It now plays once, when a device arrives.
+- Cleaning up deleted files read the whole block store from disks with a large read-ahead: on a
+  backup device, 81 GB in an hour. It now asks for a few KB per block.
+- A shared folder with several hundred thousand files was read and hashed again on every start, for
+  as long as that takes: its index was thrown away once it passed 64 MB.
+- A shared folder or a large file in it could not be opened from other devices after a scan that failed
+  (a full disk), until it changed or the node restarted. The files themselves were never touched.
+- The memory of a folder that is no longer shared was only given back at the next start.
+- Stopping or restarting the node no longer waits for a shared folder's scan to finish. Until it did,
+  the app looked online and the device was unreachable.
+
+## Added
+
+- `zig build swarm-sim` times discovery and reconnection in a swarm of Docker nodes.
+
 # 0.8.4 - 2026-12-25
 
 Devices on 0.4.0 and later work together. The Browse page can now draw your devices as a live map,
