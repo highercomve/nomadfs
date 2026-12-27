@@ -27,6 +27,10 @@ before 1.0, a minor version may break compatibility.
 - Deleted files' blocks are collected after a file was deleted or replaced, not after every change,
   and at most a twentieth of the time. Freed space can take a few hours to come back on a device
   with a very large store.
+- Android: with the app in the background, the phone rests. It looks for devices every two minutes
+  instead of every 30 seconds, and the other devices, told at once, contact it that rarely too. It
+  still answers right away. A phone that vanishes meanwhile shows as offline after up to 2.5 minutes.
+- Background threads sleep until there is something to do instead of looking several times a second.
 - The app no longer waits for a file being added, a sync or a large folder change before it answers
   anything else.
 

@@ -508,17 +508,9 @@ pub const ShareIndex = struct {
     }
 
     fn rescanLoop(self: *ShareIndex) void {
-        const step = 200 * std.time.ns_per_ms;
         // Scan at once: registered shares are unlisted until scanned.
         self.rescanAll();
-        var waited: u64 = 0;
-        while (self.worker.isRunning()) {
-            sync.sleep(step);
-            waited += step;
-            if (waited < self.rescan_interval_ns) continue;
-            waited = 0;
-            self.rescan(.due);
-        }
+        while (self.worker.wait(self.rescan_interval_ns)) self.rescan(.due);
     }
 
     fn pauseAfter(self: *const ShareIndex, scan_ms: u64) u64 {

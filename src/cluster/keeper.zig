@@ -191,7 +191,6 @@ pub const Keeper = struct {
     interval_ns: u64 = 60 * std.time.ns_per_s,
     /// The background thread (sync.Worker); its loop watches worker.running.
     worker: sync.Worker = .{},
-    woken: std.atomic.Value(bool) = .init(false),
     /// Serializes rounds (the thread, runNow from tests and the app).
     round_mutex: sync.Mutex = .{},
 
@@ -219,17 +218,14 @@ pub const Keeper = struct {
 
     /// Run a round soon (something changed: a file was added, membership).
     pub fn wake(self: *Keeper) void {
-        self.woken.store(true, .release);
+        self.worker.wake();
     }
 
     fn loop(self: *Keeper) void {
-        const step = 200 * std.time.ns_per_ms;
-        var waited: u64 = self.interval_ns - 5 * std.time.ns_per_s; // first round soon
-        while (self.worker.isRunning()) {
-            sync.sleep(step);
-            waited += step;
-            if (waited < self.interval_ns and !self.woken.swap(false, .acq_rel)) continue;
-            waited = 0;
+        var pause: u64 = 5 * std.time.ns_per_s; // first round soon
+        while (self.worker.wait(pause)) : (pause = self.interval_ns) {
+            // Woken for one of many files being added: one round for a few.
+            sync.sleep(200 * std.time.ns_per_ms);
             _ = self.round() catch |err| std.debug.print("keeper: round failed: {any}\n", .{err});
         }
     }

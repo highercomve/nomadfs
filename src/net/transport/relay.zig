@@ -84,7 +84,7 @@ const RelayedConnectionImpl = struct {
         const now = @import("../../sync.zig").monotonicMillis();
         const state = self.yamux.keepAliveState(now);
         if (state == .dead) {
-            std.debug.print("relayed connection to {x}: no answer for {d} s, closing\n", .{ getRemoteNodeID(ctx).bytes[0..4], @divTrunc(@import("yamux.zig").keepalive_dead_ms, 1000) });
+            std.debug.print("relayed connection to {x}: no answer for {d} s, closing\n", .{ getRemoteNodeID(ctx).bytes[0..4], @divTrunc(self.yamux.deadAfterMs(), 1000) });
             close(ctx);
             return;
         }
@@ -112,6 +112,11 @@ const RelayedConnectionImpl = struct {
         self.yamux.reapClosed(now);
         if (ping) self.yamux.sendPing(now);
         self.maintaining.store(false, .release);
+    }
+
+    fn setResting(ctx: *anyopaque, on: bool) void {
+        const self: *RelayedConnectionImpl = @ptrCast(@alignCast(ctx));
+        self.yamux.resting.store(on, .monotonic);
     }
 
     fn isInUse(ctx: *anyopaque) bool {
@@ -165,6 +170,7 @@ const vtable = network.Connection.ConnectionVTable{
     .isClosed = RelayedConnectionImpl.isClosed,
     .isInUse = RelayedConnectionImpl.isInUse,
     .maintain = RelayedConnectionImpl.maintain,
+    .setResting = RelayedConnectionImpl.setResting,
 };
 
 const stream_vtable = network.Stream.StreamVTable{

@@ -109,6 +109,7 @@ pub fn nodeOpen(gpa: std.mem.Allocator, args: NodeOpenArgs) !void {
     // A page's batch begun on an earlier node never lands on this one.
     _ = g_node_session.fetchAdd(1, .acq_rel);
     if (after_node_open) |wire| wire(node);
+    if (g_resting.load(.acquire)) node.node.setResting(true);
 
     // Reach the devices this one joined (config bootstrap_peers), and keep
     // finding devices: the same thread re-dials remembered ones and looks
@@ -140,6 +141,24 @@ pub var before_node_close: ?*const fn () void = null;
 /// opened (node_open, joining with an invite, a restart, a key rotation):
 /// whatever the page listens to on the node is wired here. Set by main.
 pub var after_node_open: ?*const fn (node: *mobile.NodeHandle) void = null;
+
+/// The app is in the background (background.zig).
+var g_resting: std.atomic.Value(bool) = .init(false);
+
+/// Tells the running node, and the next one opened. From the UI thread, which
+/// must not wait for the lock a starting node holds.
+pub fn setResting(on: bool) void {
+    g_resting.store(on, .release);
+    const Tell = struct {
+        fn run() void {
+            const handle = mediaAcquire() orelse return;
+            defer mediaRelease();
+            handle.node.setResting(g_resting.load(.acquire));
+        }
+    };
+    const t = std.Thread.spawn(.{}, Tell.run, .{}) catch return;
+    t.detach();
+}
 
 pub fn mediaRelease() void {
     _ = g_media_users.fetchSub(1, .acq_rel);

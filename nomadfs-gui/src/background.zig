@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const oriel = @import("oriel");
+const commands = @import("commands.zig");
 
 pub const supported = builtin.abi.isAndroid();
 
@@ -25,6 +26,18 @@ var running: std.atomic.Value(bool) = .init(false);
 pub fn setup() void {
     if (!supported) return;
     oriel.android.onSystemEvent(onSystemEvent);
+    oriel.lifecycle.subscribe(onLifecycle) catch {};
+}
+
+/// With no window in front the node rests: it and the devices it is
+/// connected to let the phone's radio and processor sleep.
+fn onLifecycle(event: oriel.lifecycle.Event) void {
+    const on = switch (event) {
+        .background => true,
+        .foreground => false,
+        else => return,
+    };
+    commands.setResting(on);
 }
 
 fn onSystemEvent(name: []const u8, data: []const u8) void {

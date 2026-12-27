@@ -127,6 +127,12 @@ pub const keepalive_idle_ms: i64 = 15 * std.time.ms_per_s;
 /// that dropped the mapping, a phone that slept), though no reset came.
 pub const keepalive_dead_ms: i64 = 45 * std.time.ms_per_s;
 
+/// The same while either device rests (Session.resting): each PING wakes a
+/// phone's radio for seconds. Still below the minutes after which networks
+/// forget an idle TCP connection.
+pub const resting_idle_ms: i64 = 60 * std.time.ms_per_s;
+pub const resting_dead_ms: i64 = 150 * std.time.ms_per_s;
+
 /// Resets owed to the peer for reaped streams, at most: one per tracked
 /// stream, the most reapClosed can free in a round.
 pub const max_pending_resets = MaxStreams * 2;
@@ -153,6 +159,9 @@ pub const Session = struct {
     closed: bool = false,
     /// The peer sent GO_AWAY: no new streams, existing streams keep working.
     go_away: bool = false,
+    /// This device or the peer is a phone at rest: fewer PINGs, more
+    /// patience.
+    resting: std.atomic.Value(bool) = .init(false),
     /// When a frame last arrived (monotonic ms): written by the reader.
     last_rx_ms: std.atomic.Value(i64) = .init(0),
     /// When keepAlive last sent a PING; only keepAlive's caller touches it.
@@ -586,11 +595,17 @@ pub const Session = struct {
     /// caller that must not block on the write (a relayed session's ping
     /// can wait on the relay's stream window): it sends the ping elsewhere.
     pub fn keepAliveState(self: *Session, now_ms: i64) KeepAlive {
+        const resting = self.resting.load(.monotonic);
+        const idle_ms = if (resting) resting_idle_ms else keepalive_idle_ms;
         const idle = now_ms - self.last_rx_ms.load(.monotonic);
-        if (idle >= keepalive_dead_ms) return .dead;
-        if (idle < keepalive_idle_ms or now_ms - self.last_ping_ms < keepalive_idle_ms) return .alive;
+        if (idle >= self.deadAfterMs()) return .dead;
+        if (idle < idle_ms or now_ms - self.last_ping_ms < idle_ms) return .alive;
         self.last_ping_ms = now_ms;
         return .ping;
+    }
+
+    pub fn deadAfterMs(self: *const Session) i64 {
+        return if (self.resting.load(.monotonic)) resting_dead_ms else keepalive_dead_ms;
     }
 
     /// Writes one PING. Not while another frame is being written: traffic
@@ -1115,4 +1130,28 @@ test "keepalive: every chunk of a large frame counts as received" {
     try session.handleData(.{ .type = .DATA, .flags = 0, .stream_id = stream.id, .length = len });
     try std.testing.expect(session.last_rx_ms.load(.monotonic) > 0);
     try std.testing.expectEqual(@as(usize, 0), source.left);
+}
+
+test "keepalive: at rest it pings and gives up later" {
+    const Sink = struct {
+        fn read(_: *anyopaque, _: []u8) anyerror!usize {
+            return 0;
+        }
+        fn write(_: *anyopaque, bytes: []const u8) anyerror!usize {
+            return bytes.len;
+        }
+        fn close(_: *anyopaque) void {}
+        const vtable: network.Stream.StreamVTable = .{ .read = read, .write = write, .close = close };
+    };
+    var sink: Sink = .{};
+    const session = try Session.init(std.testing.allocator, network.Stream.init(&sink, &Sink.vtable), false);
+    defer session.deinit();
+    const t0 = session.last_rx_ms.load(.monotonic);
+    session.resting.store(true, .monotonic);
+    try std.testing.expectEqual(Session.KeepAlive.alive, session.keepAliveState(t0 + keepalive_dead_ms));
+    try std.testing.expectEqual(Session.KeepAlive.ping, session.keepAliveState(t0 + resting_idle_ms));
+    try std.testing.expectEqual(Session.KeepAlive.dead, session.keepAliveState(t0 + resting_dead_ms));
+    // Back: the usual limits, at once.
+    session.resting.store(false, .monotonic);
+    try std.testing.expectEqual(Session.KeepAlive.dead, session.keepAliveState(t0 + keepalive_dead_ms));
 }

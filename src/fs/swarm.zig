@@ -78,6 +78,8 @@ pub const SwarmFolder = struct {
     peers_synced: u32 = 0,
     peers_failed: u32 = 0,
     sync_interval_ns: u64 = 10 * std.time.ns_per_s,
+    /// Rounds are rarer (Node.setResting).
+    resting: std.atomic.Value(bool) = .init(false),
     /// Serialises sync rounds (the loop and syncNow).
     sync_mutex: sync.Mutex = .{},
     /// Run after each sync round on the folder's thread (backed-up shares
@@ -289,6 +291,7 @@ pub const SwarmFolder = struct {
     /// before the lock), writes it.
     fn saveLocked(self: *SwarmFolder) !void {
         self.dirty = true;
+        self.worker.wake(); // it writes what flushSave leaves for later
         _ = self.generation.fetchAdd(1, .release);
     }
 
@@ -1421,15 +1424,23 @@ pub const SwarmFolder = struct {
         self.worker.stop();
     }
 
+    fn savePending(self: *SwarmFolder) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.dirty;
+    }
+
     fn loop(self: *SwarmFolder) void {
-        const step = 200 * std.time.ns_per_ms;
-        var waited: u64 = self.sync_interval_ns - 2 * std.time.ns_per_s; // first round soon
-        while (self.worker.isRunning()) {
-            sync.sleep(step);
-            waited += step;
-            self.flushSave(); // edits batched in the last second
-            if (waited < self.sync_interval_ns) continue;
-            waited = 0;
+        var next = sync.monotonicMillis() + 2 * std.time.ms_per_s; // first round soon
+        while (true) {
+            const left: u64 = @intCast(@max(0, next - sync.monotonicMillis()));
+            // Edits of the last second are written together, a second later.
+            const pause = if (self.savePending()) @min(left, std.time.ms_per_s) else left;
+            if (!self.worker.wait(pause * std.time.ns_per_ms)) return;
+            self.flushSave();
+            if (sync.monotonicMillis() < next) continue;
+            const every_ns = self.sync_interval_ns * @as(u64, if (self.resting.load(.acquire)) 6 else 1);
+            next = sync.monotonicMillis() + @as(i64, @intCast(every_ns / std.time.ns_per_ms));
             _ = self.syncNow() catch {};
             const hooks = blk: {
                 self.mutex.lock();

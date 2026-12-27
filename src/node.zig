@@ -102,6 +102,8 @@ pub const Node = struct {
     /// Sorts blocks stored before the read cache existed, once (sortLegacyCache).
     cache_thread: ?std.Thread = null,
     cache_running: std.atomic.Value(bool) = .init(false),
+    /// Ends the cache thread's sleep when it is to stop.
+    cache_alarm: sync.Alarm = .{},
     gc_missing_share_roots: std.atomic.Value(bool) = .init(false),
     gc_waiting_for_sync: std.atomic.Value(bool) = .init(false),
     /// Answers GET_NODE_INFO.
@@ -1294,6 +1296,7 @@ pub const Node = struct {
 
     fn stopCacheThread(self: *Node) void {
         self.cache_running.store(false, .release);
+        self.cache_alarm.ring();
         if (self.cache_thread) |t| t.join();
         self.cache_thread = null;
     }
@@ -1374,7 +1377,7 @@ pub const Node = struct {
                     };
                 }
             }
-            sync.sleep(500 * std.time.ns_per_ms);
+            self.cache_alarm.wait(@as(u64, @intCast(@max(0, next - sync.monotonicMillis()))) * std.time.ns_per_ms);
         }
     }
 
@@ -1523,6 +1526,16 @@ pub const Node = struct {
     /// the node or the next call.
     pub fn bootstrap(self: *Node, peer_urls: [][]const u8, swarm_key: []const u8) !void {
         return self.reconnect.start(peer_urls, swarm_key);
+    }
+
+    /// A phone whose app went to the background (`on`), or came back: its
+    /// rounds are rarer, and the other devices, told at once, contact it
+    /// rarely too. It stays reachable: a request is answered as ever.
+    pub fn setResting(self: *Node, on: bool) void {
+        self.discovery_node.setRole(net.discovery.rpc.Roles.resting, on);
+        self.connection_manager.setResting(on);
+        if (self.swarm) |folder| folder.resting.store(on, .release);
+        self.reconnect.greetAll();
     }
 
     pub const DiscoveryPhase = Reconnect.Phase;

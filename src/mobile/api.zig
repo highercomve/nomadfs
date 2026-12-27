@@ -759,24 +759,72 @@ test "a new network retries a bootstrap peer that never answered" {
         fn done(node: *NodeHandle) u32 {
             return node.node.discoveryStatus().completed_rounds;
         }
+        // As the connection manager does when it finds another network.
+        fn newNetwork(node: *NodeHandle) void {
+            _ = node.node.connection_manager.network_changes.fetchAdd(1, .acq_rel);
+            node.node.connection_manager.on_news.?.ring();
+        }
     };
     // Past the rounds that try it anyway: each new network starts one.
     var waited: usize = 0;
     while (Rounds.done(node_b) < 6) : (waited += 1) {
         if (waited > 1500) return error.TestTimeout;
         const before = Rounds.done(node_b);
-        if (before > 0) _ = manager.network_changes.fetchAdd(1, .acq_rel);
+        if (before > 0) Rounds.newNetwork(node_b);
         for (0..50) |_| if (Rounds.done(node_b) == before) nomadfs.sync.sleep(10 * std.time.ns_per_ms);
     }
     const node_a = nomadfs_node_new("test_newnet_a.conf".ptr) orelse return error.TestUnexpectedResult;
     defer nomadfs_node_free(node_a);
     try testing.expectEqual(nomadfs_ok, nomadfs_node_run(node_a));
-    _ = manager.network_changes.fetchAdd(1, .acq_rel);
+    Rounds.newNetwork(node_b);
     const started = nomadfs.sync.monotonicMillis();
     while (!manager.isConnected(node_a.node.connection_manager.node_id)) {
         if (nomadfs.sync.monotonicMillis() - started > 3000) return error.TestTimeout;
         nomadfs.sync.sleep(10 * std.time.ns_per_ms);
     }
+}
+
+test "a device at rest is left alone, still answers, and is told apart at once" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dirs = [_][]const u8{ "test_rest_a", "test_rest_b" };
+    for (dirs) |d| std.Io.Dir.cwd().deleteTree(io, d) catch {};
+    defer for (dirs) |d| std.Io.Dir.cwd().deleteTree(io, d) catch {};
+    for (dirs) |d| try std.Io.Dir.cwd().createDirPath(io, d);
+    const cfg_paths = [_][]const u8{ "test_rest_a.conf", "test_rest_b.conf" };
+    defer cleanupFiles(io, &cfg_paths);
+    try writeConfig(cfg_paths[0], "a", 13230, "test_rest_a/data", "test_rest_a");
+    try writeConfig(cfg_paths[1], "phone", 13231, "test_rest_b/data", "test_rest_b");
+    const node_a = nomadfs_node_new("test_rest_a.conf".ptr) orelse return error.TestUnexpectedResult;
+    defer nomadfs_node_free(node_a);
+    const phone = nomadfs_node_new("test_rest_b.conf".ptr) orelse return error.TestUnexpectedResult;
+    defer nomadfs_node_free(phone);
+    try testing.expectEqual(nomadfs_ok, nomadfs_node_run(node_a));
+    try testing.expectEqual(nomadfs_ok, nomadfs_node_run(phone));
+    try testing.expectEqual(nomadfs_ok, nomadfs_node_bootstrap(phone, "tcp://127.0.0.1:13230".ptr));
+    const phone_id = phone.node.connection_manager.node_id;
+    const dht = node_a.node.discovery_node;
+    const Wait = struct {
+        fn until(d: anytype, id: anytype, want: bool) !void {
+            for (0..400) |_| {
+                if (d.leaveAlone(id) == want and d.manager.isConnected(id)) return;
+                nomadfs.sync.sleep(10 * std.time.ns_per_ms);
+            }
+            return error.TestTimeout;
+        }
+    };
+    try Wait.until(dht, phone_id, false);
+    // The app goes to the background: the other hears it now, not with the
+    // phone's next round, which is minutes away.
+    phone.node.setResting(true);
+    try Wait.until(dht, phone_id, true);
+    // Asked something, it answers as ever.
+    const conn = node_a.node.connection_manager.existingConnection(phone_id) orelse return error.TestUnexpectedResult;
+    defer conn.deinit();
+    const began = nomadfs.sync.monotonicMillis();
+    try dht.ping(conn);
+    try testing.expect(nomadfs.sync.monotonicMillis() - began < 1000);
+    phone.node.setResting(false);
+    try Wait.until(dht, phone_id, false);
 }
 
 test "mobile: two nodes put and retrieve a file through the C ABI" {

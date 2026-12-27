@@ -23,6 +23,12 @@ pub const Reconnect = struct {
     trust_store: *device.trust.Store,
     thread: ?std.Thread = null,
     running: std.atomic.Value(bool) = .init(false),
+    /// Ends the thread's sleep: stopping, a connection lost, another
+    /// network, `greet`.
+    alarm: sync.Alarm = .{},
+    /// A round is wanted now: this device began or ended its rest, and the
+    /// others hear of it with the round's pings.
+    greet: std.atomic.Value(bool) = .init(false),
     status_mutex: sync.Mutex = .{},
     status_now: Status = .{},
     /// What the thread knows of the devices met before, for `knownDevices`.
@@ -31,6 +37,9 @@ pub const Reconnect = struct {
     known: [KnownPeers.max_entries]Known = undefined,
     known_count: usize = 0,
     // The rest is the thread's alone.
+    /// The round under way was asked for, or follows a change of network:
+    /// phones at rest are pinged too.
+    greeting: bool = true,
     /// Devices met before, with all their addresses; re-dialed to rejoin
     /// the swarm from any network (Tailscale away from home).
     known_peers: KnownPeers,
@@ -67,11 +76,14 @@ pub const Reconnect = struct {
             .known_peers = try KnownPeers.load(allocator, std.Io.Threaded.global_single_threaded.io(), peers_path),
             .saved_at_ms = sync.monotonicMillis(),
         };
+        connection_manager.on_news = &self.alarm;
         return self;
     }
 
+    /// After the connection manager stopped: its reaper rings `alarm`.
     pub fn destroy(self: *Reconnect) void {
         self.stop();
+        self.connection_manager.on_news = null;
         self.known_peers.deinit();
         self.redial.deinit(self.allocator);
         self.allocator.destroy(self);
@@ -87,12 +99,19 @@ pub const Reconnect = struct {
     /// Tells the thread to end, without waiting for it.
     pub fn cancel(self: *Reconnect) void {
         self.running.store(false, .release);
+        self.alarm.ring();
     }
 
     pub fn stop(self: *Reconnect) void {
         self.cancel();
         if (self.thread) |t| t.join();
         self.thread = null;
+    }
+
+    /// Starts a round now that tells every device this one's roles.
+    pub fn greetAll(self: *Reconnect) void {
+        self.greet.store(true, .release);
+        self.alarm.ring();
     }
 
     fn isRunning(self: *const Reconnect) bool {
@@ -140,6 +159,7 @@ pub const Reconnect = struct {
         while (true) : (round +%= 1) {
             const woken = self.sleepUntilNextRound(pause_ns);
             if (woken == .stopped) return;
+            self.greeting = woken != .due;
             // Bootstrap peers still missing: at first, then now and then,
             // and always from a new network.
             const missing = bootstraps.left() > 0 and (woken == .new_network or round < 4 or round % 10 == 0);
@@ -251,6 +271,7 @@ pub const Reconnect = struct {
     const Redial = struct { at_ms: i64, failures: u8 };
     /// The maintenance round, and the faster one while no anchor answers.
     const round_ns: u64 = 30 * std.time.ns_per_s;
+    const resting_round_ns: u64 = 2 * std.time.ns_per_min;
     const cut_off_round_ns: u64 = 5 * std.time.ns_per_s;
     /// An anchor that doesn't answer is tried again at least this often.
     const anchor_redial_max_ms: i64 = 10 * std.time.ms_per_s;
@@ -262,7 +283,7 @@ pub const Reconnect = struct {
     fn nextRoundNs(self: *Reconnect) u64 {
         if (!self.cutOffFromAnchors()) {
             self.cut_off_since_ms = null;
-            return round_ns;
+            return if (self.connection_manager.resting.load(.acquire)) resting_round_ns else round_ns;
         }
         var addrs: [4]net.compat.Address = undefined;
         if (net.local_addrs.list(&addrs, 0) == 0) return round_ns;
@@ -386,6 +407,8 @@ pub const Reconnect = struct {
         tried: std.atomic.Value(usize) = .init(0),
         /// An anchor that was lost answered.
         anchor_back: std.atomic.Value(bool) = .init(false),
+        /// This device has something to say to everyone (Reconnect.greeting).
+        greeting: bool,
 
         fn dial(round: *DialRound, i: usize) void {
             const self = round.owner;
@@ -405,6 +428,8 @@ pub const Reconnect = struct {
             }
             // Refreshes both sides' routing tables and addresses, and keeps
             // a relayed connection from going idle.
+            // A phone at rest is spared, unless this device has news.
+            if (!round.greeting and self.discovery_node.leaveAlone(d.entry.id)) return;
             self.discovery_node.ping(conn) catch {};
         }
 
@@ -487,7 +512,7 @@ pub const Reconnect = struct {
                 .was_lost = self.redial.contains(e.id),
             });
         }
-        var round = DialRound{ .owner = self, .dials = dials.items, .swarm_key = swarm_key, .started_ms = now };
+        var round = DialRound{ .owner = self, .dials = dials.items, .swarm_key = swarm_key, .started_ms = now, .greeting = self.greeting };
         sync.parallelFor(max_parallel_dials, dials.items.len, &round, DialRound.dial);
         if (round.anchor_back.load(.acquire)) {
             self.forgetDialFailures();
@@ -586,30 +611,31 @@ pub const Reconnect = struct {
     /// connection closed (a frozen app's sockets, a relay gone), so devices
     /// come back in seconds, 3 s after the last round at least; at once when
     /// this device changed networks.
-    fn sleepUntilNextRound(self: *Reconnect, total_ns: u64) enum { stopped, due, new_network } {
-        const min_ns = 3 * std.time.ns_per_s;
-        const sleep_chunk = 100 * std.time.ns_per_ms;
+    fn sleepUntilNextRound(self: *Reconnect, total_ns: u64) enum { stopped, due, asked, new_network } {
         const lost = self.connection_manager.lost.load(.monotonic);
-        var elapsed: u64 = 0;
-        while (elapsed < total_ns) : (elapsed += sleep_chunk) {
+        const began = sync.monotonicMillis();
+        const end = began + @as(i64, @intCast(total_ns / std.time.ns_per_ms));
+        while (true) {
             if (!self.isRunning()) return .stopped;
             if (self.networkChanged()) return .new_network;
-            if (elapsed >= min_ns and self.connection_manager.lost.load(.monotonic) != lost) return .due;
-            sync.sleep(sleep_chunk);
+            if (self.greet.swap(false, .acq_rel)) return .asked;
+            const until = if (self.connection_manager.lost.load(.monotonic) != lost) @min(end, began + 3000) else end;
+            const left = until - sync.monotonicMillis();
+            if (left <= 0) return .due;
+            self.alarm.wait(@as(u64, @intCast(left)) * std.time.ns_per_ms);
         }
-        return if (self.isRunning()) .due else .stopped;
     }
 
     /// Sleeps up to `total_ns`, waking early when bootstrapping is cancelled.
     /// Returns whether bootstrapping is still running.
     fn sleepWhileBootstrapping(self: *Reconnect, total_ns: u64) bool {
-        const sleep_chunk = 100 * std.time.ns_per_ms;
-        var elapsed: u64 = 0;
-        while (elapsed < total_ns) : (elapsed += sleep_chunk) {
-            if (!self.isRunning()) return false;
-            sync.sleep(sleep_chunk);
+        const end = sync.monotonicMillis() + @as(i64, @intCast(total_ns / std.time.ns_per_ms));
+        while (self.isRunning()) {
+            const left = end - sync.monotonicMillis();
+            if (left <= 0) return true;
+            self.alarm.wait(@as(u64, @intCast(left)) * std.time.ns_per_ms);
         }
-        return self.isRunning();
+        return false;
     }
 
     const bootstrap_head_start_ms: i64 = 500;

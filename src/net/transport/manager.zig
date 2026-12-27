@@ -19,6 +19,8 @@ pub const ConnectionManager = struct {
         handler_thread: ?std.Thread = null,
         /// Opened by this device (openSession).
         dialed: bool = false,
+        /// The peer said it rests (rpc.Roles.resting).
+        peer_resting: bool = false,
     };
 
     pub const max_connections = 256;
@@ -58,6 +60,12 @@ pub const ConnectionManager = struct {
     /// that lost one reconnects at once rather than on its next round
     /// (Node's maintenance loop watches it).
     lost: std.atomic.Value(u32) = .init(0),
+    /// Wakes the reaper: stopping, or resting changed.
+    alarm: sync.Alarm = .{},
+    /// Rung when `lost` or `network_changes` moved. Set before start().
+    on_news: ?*sync.Alarm = null,
+    /// This device rests (Node.setResting).
+    resting: std.atomic.Value(bool) = .init(false),
     /// Counts the times this device joined another network (Node's
     /// maintenance loop reconnects at once).
     network_changes: std.atomic.Value(u32) = .init(0),
@@ -250,6 +258,7 @@ pub const ConnectionManager = struct {
 
         self.running.store(false, .release);
         self.mutex.unlock();
+        self.alarm.ring();
         self.handshakes.stop();
         if (self.mdns) |*m| {
             m.stop();
@@ -314,6 +323,27 @@ pub const ConnectionManager = struct {
         if (now == 0) return; // on none: nobody to dial yet
         std.debug.print("network: changed; reconnecting\n", .{});
         _ = self.network_changes.fetchAdd(1, .acq_rel);
+        if (self.on_news) |news| news.ring();
+    }
+
+    /// This device rests, or no longer does: its connections with it.
+    pub fn setResting(self: *ConnectionManager, on: bool) void {
+        self.resting.store(on, .release);
+        self.mutex.lock();
+        for (self.connections.items) |mc| mc.conn.setResting(on or mc.peer_resting);
+        self.mutex.unlock();
+        self.alarm.ring();
+    }
+
+    /// `peer` rests, or no longer does.
+    pub fn setPeerResting(self: *ConnectionManager, peer: id.NodeID, on: bool) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.connections.items) |*mc| {
+            if (!mc.conn.getRemoteNodeID().eql(peer)) continue;
+            mc.peer_resting = on;
+            mc.conn.setResting(on or self.resting.load(.acquire));
+        }
     }
 
     /// Upkeep of every connection: closes the ones found dead.
@@ -338,20 +368,17 @@ pub const ConnectionManager = struct {
     }
 
     fn runReaper(self: *ConnectionManager) void {
-        const network_look_ms = 1000;
-        var until_look: i64 = network_look_ms;
-        while (self.running.load(.acquire)) {
-            // Sleep in small increments
-            const sleep_interval = 100; // ms
-            var total_slept: u64 = 0;
-            while (total_slept < self.reap_interval_ms and self.running.load(.acquire)) : (total_slept += sleep_interval) {
-                sync.sleep(sleep_interval * std.time.ns_per_ms);
-                until_look -= sleep_interval;
-                if (until_look > 0) continue;
-                until_look = network_look_ms;
-                self.lookAtNetworks(local_addrs.fingerprint());
-            }
+        var reaped = sync.monotonicMillis();
+        while (true) {
+            const resting = self.resting.load(.acquire);
+            const next_reap = reaped + @as(i64, @intCast(self.reap_interval_ms * @as(u64, if (resting) 3 else 1)));
+            const look_ms: i64 = if (resting) 10_000 else 1000;
+            const left = @max(0, next_reap - sync.monotonicMillis());
+            self.alarm.wait(@as(u64, @intCast(@min(left, look_ms))) * std.time.ns_per_ms);
             if (!self.running.load(.acquire)) break;
+            self.lookAtNetworks(local_addrs.fingerprint());
+            if (sync.monotonicMillis() < next_reap) continue;
+            reaped = sync.monotonicMillis();
 
             self.maintainConnections();
 
@@ -366,7 +393,10 @@ pub const ConnectionManager = struct {
                 const is_closed = mc.conn.isClosed();
 
                 if (is_closed or is_idle) {
-                    if (is_closed) _ = self.lost.fetchAdd(1, .monotonic);
+                    if (is_closed) {
+                        _ = self.lost.fetchAdd(1, .monotonic);
+                        if (self.on_news) |news| news.ring();
+                    }
                     const removed_mc = self.connections.orderedRemove(i);
                     self.mutex.unlock();
                     retireConnection(removed_mc);
@@ -590,6 +620,7 @@ pub const ConnectionManager = struct {
             .handler_thread = handler_thread,
             .dialed = dialed,
         });
+        conn.setResting(self.resting.load(.acquire));
         self.clearBackoffLocked(conn.getRemoteNodeID());
     }
 

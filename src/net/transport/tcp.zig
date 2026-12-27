@@ -78,9 +78,14 @@ const TcpConnectionImpl = struct {
         // Silent past the keepalive: closed, so the manager counts it as
         // lost and the node reconnects at once.
         if (!self.yamux.keepAlive(now)) {
-            std.debug.print("connection to {x}: no answer for {d} s, closing\n", .{ getRemoteNodeID(ctx).bytes[0..4], @divTrunc(@import("yamux.zig").keepalive_dead_ms, 1000) });
+            std.debug.print("connection to {x}: no answer for {d} s, closing\n", .{ getRemoteNodeID(ctx).bytes[0..4], @divTrunc(self.yamux.deadAfterMs(), 1000) });
             close(ctx);
         }
+    }
+
+    fn setResting(ctx: *anyopaque, on: bool) void {
+        const self: *TcpConnectionImpl = @ptrCast(@alignCast(ctx));
+        self.yamux.resting.store(on, .monotonic);
     }
 
     pub fn isInUse(ctx: *anyopaque) bool {
@@ -129,6 +134,7 @@ const tcp_connection_vtable = network.Connection.ConnectionVTable{
     .isClosed = TcpConnectionImpl.isClosed,
     .isInUse = TcpConnectionImpl.isInUse,
     .maintain = TcpConnectionImpl.maintain,
+    .setResting = TcpConnectionImpl.setResting,
 };
 
 const yamux_stream_vtable = network.Stream.StreamVTable{

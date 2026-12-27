@@ -234,6 +234,9 @@ pub const Connection = struct {
         /// Periodic cleanup; may perform I/O, so callers must hold no pool lock.
         maintain: ?*const fn (ctx: *anyopaque) void = null,
 
+        /// Whether to keep it alive with as little traffic as it takes.
+        setResting: ?*const fn (ctx: *anyopaque, on: bool) void = null,
+
         /// Whether anyone besides the manager is using the connection
         /// (holding a reference or an open stream). Used by idle reaping.
         isInUse: *const fn (ctx: *anyopaque) bool,
@@ -318,6 +321,12 @@ pub const Connection = struct {
         const p = self.ptr orelse return;
         const v = self.vtable orelse return;
         if (v.maintain) |f| f(p);
+    }
+
+    pub fn setResting(self: Connection, on: bool) void {
+        const p = self.ptr orelse return;
+        const v = self.vtable orelse return;
+        if (v.setResting) |f| f(p, on);
     }
 
     pub fn isInUse(self: Connection) bool {

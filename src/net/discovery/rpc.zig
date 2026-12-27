@@ -138,6 +138,9 @@ pub const Roles = struct {
     pub const video_thumbs: u8 = 1 << 3;
     /// The device sends its whole swarm backup to a cold archive bucket.
     pub const deep_backup: u8 = 1 << 4;
+    /// A phone with the app in the background: contact it rarely, each
+    /// message wakes its radio.
+    pub const resting: u8 = 1 << 5;
 };
 
 pub const MessagePayload = union(MessageType) {

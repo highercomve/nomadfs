@@ -289,6 +289,21 @@ pub const Node = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         self.recordPeerRolesLocked(peer, roles, swarm, sync.monotonicMillis());
+        self.manager.setPeerResting(peer, roles & rpc.Roles.resting != 0);
+    }
+
+    /// How long a resting peer is left alone after it was heard.
+    pub const resting_quiet_ms: i64 = 110 * std.time.ms_per_s;
+
+    /// Whether `peer` rests and was heard lately: routine questions wait.
+    pub fn leaveAlone(self: *Node, peer: id.NodeID) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const now = sync.monotonicMillis();
+        for (self.peer_roles.entries[0..self.peer_roles.count]) |e| {
+            if (e.id.eql(peer)) return e.roles & rpc.Roles.resting != 0 and now - e.heard_ms < resting_quiet_ms;
+        }
+        return false;
     }
 
     fn recordPeerRolesLocked(self: *Node, peer: id.NodeID, roles: u8, swarm: [32]u8, now: i64) void {
@@ -991,6 +1006,12 @@ pub const Node = struct {
         }
     }
 
+    /// The periodic lookup: a resting phone knows nobody the others don't.
+    fn lookupNodeWorkerPolite(node: *Node, state: *lookup_mod.LookupState, peer: kbucket.PeerInfo, target: id.NodeID) void {
+        if (node.leaveAlone(peer.id)) return state.reportReply(peer.id, &.{}) catch {};
+        lookupNodeWorker(node, state, peer, target);
+    }
+
     fn lookupNodeWorker(node: *Node, state: *lookup_mod.LookupState, peer: kbucket.PeerInfo, target: id.NodeID) void {
         // std.debug.print("Lookup: [{x}] Querying peer {x}\n", .{ target.bytes[0..4], peer.id.bytes[0..4] });
 
@@ -1028,7 +1049,7 @@ pub const Node = struct {
         var state = try lookup_mod.LookupState.init(self.allocator, target, initial_peers);
         defer state.deinit();
 
-        try self.runLookup(&state, lookupNodeWorker, .{target});
+        try self.runLookup(&state, lookupNodeWorkerPolite, .{target});
     }
 
     pub fn sendFindNode(self: *Node, addresses: []const network.Address, target: id.NodeID, peer_id: ?id.NodeID, via: *?network.Address) ![]kbucket.PeerInfo {

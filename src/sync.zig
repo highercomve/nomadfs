@@ -131,12 +131,63 @@ pub fn sleep(nanoseconds: u64) void {
 }
 
 /// Returns current Unix timestamp in seconds.
+/// A sleep that ends early when something happens, so that a background
+/// thread needs no timer of its own to notice it: a phone's processor only
+/// rests between timers.
+pub const Alarm = struct {
+    mutex: Mutex = .{},
+    cond: Condition = .{},
+    rung: bool = false,
+
+    /// Sleeps `ns`, or until ring(). One rung since the last wait ends this
+    /// one at once.
+    pub fn wait(self: *Alarm, ns: u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const until = monotonicMillis() + @as(i64, @intCast(@min(ns / std.time.ns_per_ms, std.math.maxInt(u32))));
+        while (!self.rung) {
+            const left = until - monotonicMillis();
+            if (left <= 0) return;
+            self.cond.timedWait(&self.mutex, @as(u64, @intCast(left)) * std.time.ns_per_ms);
+        }
+        self.rung = false;
+    }
+
+    pub fn ring(self: *Alarm) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.rung = true;
+        self.cond.broadcast();
+    }
+};
+
+test "an alarm wakes its sleeper at once, also when rung before" {
+    var alarm: Alarm = .{};
+    alarm.ring();
+    var began = monotonicMillis();
+    alarm.wait(5 * std.time.ns_per_s);
+    const Ringer = struct {
+        fn run(a: *Alarm) void {
+            sleep(50 * std.time.ns_per_ms);
+            a.ring();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Ringer.run, .{&alarm});
+    alarm.wait(5 * std.time.ns_per_s);
+    t.join();
+    try std.testing.expect(monotonicMillis() - began < 2000);
+    began = monotonicMillis();
+    alarm.wait(60 * std.time.ns_per_ms); // not rung: the whole time
+    try std.testing.expect(monotonicMillis() - began >= 59);
+}
+
 /// One background thread: start() runs `func(args)` once (again after a
 /// stop), stop() asks it to end (its loop watches `running`) and joins it.
 /// Both are idempotent.
 pub const Worker = struct {
     running: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
+    alarm: Alarm = .{},
 
     pub fn start(self: *Worker, comptime func: anytype, args: anytype) !void {
         if (self.running.swap(true, .acq_rel)) return;
@@ -148,12 +199,24 @@ pub const Worker = struct {
 
     pub fn stop(self: *Worker) void {
         if (!self.running.swap(false, .acq_rel)) return;
+        self.alarm.ring();
         if (self.thread) |t| t.join();
         self.thread = null;
     }
 
     pub fn isRunning(self: *const Worker) bool {
         return self.running.load(.acquire);
+    }
+
+    /// For the thread's loop: sleeps `ns`, or until wake() or stop().
+    /// Returns whether to go on.
+    pub fn wait(self: *Worker, ns: u64) bool {
+        if (self.isRunning()) self.alarm.wait(ns);
+        return self.isRunning();
+    }
+
+    pub fn wake(self: *Worker) void {
+        self.alarm.ring();
     }
 };
 
