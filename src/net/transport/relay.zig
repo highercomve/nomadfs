@@ -116,7 +116,7 @@ const RelayedConnectionImpl = struct {
 
     fn setResting(ctx: *anyopaque, on: bool) void {
         const self: *RelayedConnectionImpl = @ptrCast(@alignCast(ctx));
-        self.yamux.resting.store(on, .monotonic);
+        self.yamux.setResting(on, @import("../../sync.zig").monotonicMillis());
     }
 
     fn isInUse(ctx: *anyopaque) bool {

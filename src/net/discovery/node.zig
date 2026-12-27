@@ -210,6 +210,8 @@ pub const Node = struct {
         /// The swarm manifest's digest (GET_SWARM answers nothing when the
         /// asker has the same).
         digestFn: ?*const fn (ctx: *anyopaque) [32]u8 = null,
+        /// Told that a device has another swarm manifest than this one.
+        newsFn: ?*const fn (ctx: *anyopaque) void = null,
     };
 
     /// Answers GET_NODE_INFO (node_info.zig): the encoded info,
@@ -1216,7 +1218,7 @@ pub const Node = struct {
             .STORE => |p| try self.handleStore(stream, p.key, p.value),
             .GET_BLOCK => |p| try self.handleGetBlock(stream, conn, p.cid),
             .GET_SHARES => try self.handleGetShares(stream),
-            .GET_SWARM => |p| try self.handleGetSwarm(stream, p.have),
+            .GET_SWARM => |p| try self.handleGetSwarm(stream, conn.getRemoteNodeID(), p.have),
             .GET_NODE_INFO => try self.handleGetNodeInfo(stream, conn),
             .GET_DERIVED => |p| try self.handleGetDerived(stream, conn, p.cid, p.kind),
             .ROTATE_KEY => |p| try gossip.handleRotateKey(self, stream, conn, p.epoch, p.new_key, p.signer_key, p.signature),
@@ -1460,7 +1462,7 @@ pub const Node = struct {
         try response.send(self.allocator, stream);
     }
 
-    fn handleGetSwarm(self: *Node, stream: network.Stream, have: [32]u8) !void {
+    fn handleGetSwarm(self: *Node, stream: network.Stream, peer: id.NodeID, have: [32]u8) !void {
         const same = if (self.swarm_source) |source| (if (source.digestFn) |f| std.mem.eql(u8, &f(source.ctx), &have) else false) else false;
         const manifest: []u8 = if (same)
             try self.allocator.alloc(u8, 0)
@@ -1471,6 +1473,19 @@ pub const Node = struct {
         defer self.allocator.free(manifest);
         const response = rpc.Message{ .sender_id = self.manager.node_id, .payload = .{ .SWARM = .{ .manifest = manifest } } };
         try response.send(self.allocator, stream);
+        // Who asks says what it has: heard now, not with its next ping,
+        // which may be minutes away.
+        self.notePeerSwarm(peer, have);
+        if (!same) if (self.swarm_source) |source| if (source.newsFn) |f| f(source.ctx);
+    }
+
+    /// `peer` was seen to have the swarm manifest `digest`.
+    pub fn notePeerSwarm(self: *Node, peer: id.NodeID, digest: [32]u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.peer_roles.entries[0..self.peer_roles.count]) |*e| {
+            if (e.id.eql(peer)) e.swarm = digest;
+        }
     }
 
     fn handleFindValue(self: *Node, stream: network.Stream, key: id.NodeID) !void {

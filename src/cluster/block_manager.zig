@@ -342,6 +342,17 @@ pub const BlockManager = struct {
         return self.dht_node.peerSwarmDigest(peer);
     }
 
+    /// `peer` answered that its swarm manifest is the one with this digest.
+    pub fn notePeerSwarm(self: *BlockManager, peer: NodeID, digest: [32]u8) void {
+        self.dht_node.notePeerSwarm(peer, digest);
+    }
+
+    /// Whether `peer` is a phone at rest that is not to be asked the same
+    /// thing over and over.
+    pub fn leaveAlone(self: *BlockManager, peer: NodeID) bool {
+        return self.dht_node.leaveAlone(peer);
+    }
+
     /// The trust store the handshakes check, if any.
     pub fn trustStore(self: *BlockManager) ?*@import("../device/trust.zig").Store {
         return self.dht_node.trust_store;

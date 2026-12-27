@@ -30,6 +30,8 @@ before 1.0, a minor version may break compatibility.
 - Android: with the app in the background, the phone rests. It looks for devices every two minutes
   instead of every 30 seconds, and the other devices, told at once, contact it that rarely too. It
   still answers right away. A phone that vanishes meanwhile shows as offline after up to 2.5 minutes.
+  Changes in the swarm folder made on another device still reach it at once.
+- Sharing a folder in the app answers at once; its files are listed when they have been looked at.
 - Background threads sleep until there is something to do instead of looking several times a second.
 - The app no longer waits for a file being added, a sync or a large folder change before it answers
   anything else.
@@ -42,6 +44,8 @@ before 1.0, a minor version may break compatibility.
   backup device, 81 GB in an hour. It now asks for a few KB per block.
 - A shared folder with several hundred thousand files was read and hashed again on every start, for
   as long as that takes: its index was thrown away once it passed 64 MB.
+- A shared folder or a large file in it could not be opened from other devices after a scan that failed
+  (a full disk), until it changed or the node restarted. The files themselves were never touched.
 - Stopping or restarting the node no longer waits for a shared folder's scan to finish. Until it did,
   the app looked online and the device was unreachable.
 

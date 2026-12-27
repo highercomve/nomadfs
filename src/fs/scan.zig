@@ -93,8 +93,6 @@ pub const Scanner = struct {
     frames: std.ArrayList(Frame) = .empty,
     next_report_ns: i96 = 0,
     files_seen: u64 = 0,
-    /// An empty dir block, for subfolders a progress report hasn't reached.
-    empty_dir: ?Cid = null,
     /// Files read and hashed (not reused), since init.
     files_hashed: u64 = 0,
     /// How long reading and hashing them took, since init.
@@ -209,10 +207,15 @@ pub const Scanner = struct {
             (path.len > root.len and std.fs.path.isSep(path[root.len]));
     }
 
-    /// Forgets the folder at `path` and those in it: this scan left it out,
+    /// Forgets the folder at `path` and what is in it: this scan left it out,
     /// so what it stored for them is part of no published tree, whatever
     /// their stamps say, and may be collected.
     fn forgetDirs(self: *Scanner, path: []const u8) void {
+        // Files: as not seen by this scan (forgetUnseen drops them).
+        var files = self.remembered.iterator();
+        while (files.next()) |e| {
+            if (isUnder(e.key_ptr.*, path)) e.value_ptr.generation = self.generation -% 1;
+        }
         var dirs = self.dirs.iterator();
         while (dirs.next()) |e| {
             if (!std.mem.eql(u8, e.key_ptr.*, path) and !isUnder(e.key_ptr.*, path)) continue;
@@ -438,11 +441,38 @@ pub const Scanner = struct {
 
     fn reuseFile(self: *Scanner, path: []const u8, seen: Remembered) !bool {
         const target = self.target orelse return true;
+        // Its parent blocks are safe if it is in the published tree (see
+        // published_generation). Seen by a scan that failed later, they hang
+        // from nothing: still there, they are kept from now on; if not, the
+        // file is read again.
+        if (self.published_generation) |published| {
+            if (seen.generation != published and !try self.refreshParents(&seen.cid, seen.size)) return false;
+        }
         if (try target.reuseFile(path, seen.cid, self.generation)) return true;
         // A new table can reuse the parent blocks kept on disk.
         const leaves = if (seen.size == 0) &.{} else (self.leavesFromStore(seen.cid, seen.size) catch null) orelse return false;
         defer self.allocator.free(leaves);
         try target.setFile(path, seen.cid, self.generation, leaves);
+        return true;
+    }
+
+    /// Refreshes the parent blocks of the file DAG at `root` (its leaves are
+    /// the file itself); false when one is missing.
+    fn refreshParents(self: *Scanner, root: *const Cid, size: u64) !bool {
+        // First, so that none can go between looking and refreshing.
+        if (!self.store.refresh(root)) return size <= storage.dag.builder.chunk_params.max_size; // one leaf
+        const bytes = switch (try self.store.getLocalNode(root, self.allocator)) {
+            .missing => return false,
+            .leaf => return true,
+            .node => |bytes| bytes,
+        };
+        defer self.allocator.free(bytes);
+        var links = switch (codec.decode(bytes) catch return false) {
+            .parent => |links| links,
+            else => return false,
+        };
+        // Too big for a leaf: a parent, which must be here.
+        while (links.next()) |link| if (!try self.refreshParents(link.cid, link.size)) return false;
         return true;
     }
 
@@ -546,13 +576,12 @@ pub const Scanner = struct {
         return true;
     }
 
+    /// Stored each time: since the last one a collection may have dropped it.
     fn emptyDirCid(self: *Scanner) !Cid {
-        if (self.empty_dir) |c| return c;
         const bytes = try codec.encodeDir(self.allocator, &.{});
         defer self.allocator.free(bytes);
         const block = Block.new(bytes);
         try self.store.put(block);
-        self.empty_dir = block.cid;
         return block.cid;
     }
 };
@@ -672,4 +701,22 @@ test "scan: progress lists folders not reached yet, and the files done" {
     try testing.expectEqual(@as(u64, 3), done.files);
     try testing.expect(full.find("b").?.mtime > 0);
     try testing.expectEqual(@as(u64, 3), full.find("b").?.size);
+}
+
+test "scan: the placeholder for a folder not reached yet is there each time" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+    var store = try StorageEngine.init(testing.allocator, base);
+    defer store.deinit();
+    var scanner = Scanner.init(testing.allocator, testing.io, &store);
+    defer scanner.deinit();
+    const cid = try scanner.emptyDirCid();
+    // Collected between the first scans of two shares.
+    try tmp.dir.deleteFile(testing.io, &std.fmt.bytesToHex(cid, .lower));
+    try testing.expect(!store.has(&cid));
+    _ = try scanner.emptyDirCid();
+    try testing.expect(store.has(&cid));
 }

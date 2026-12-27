@@ -1046,11 +1046,14 @@ pub const Node = struct {
         if (self.keeper) |k| k.wake();
     }
 
-    /// Shares a folder (scanned at once), or replaces the folder of a share.
+    /// Shares a folder, or replaces the folder of a share.
     pub fn addShare(self: *Node, name: []const u8, path: []const u8) !void {
         const index = self.shares orelse return error.StorageDisabled;
-        try index.add(name, path);
+        // Its thread scans it: adding answers at once, and the listing fills
+        // in as it goes.
+        try index.register(name, path);
         try index.start();
+        index.worker.wake();
     }
 
     /// Stops sharing a folder; false if it wasn't shared.
@@ -1328,7 +1331,9 @@ pub const Node = struct {
             .busy, .skipped, .not_ready => gc_busy_retry_ms,
             .ran, .ran_retry_soon => gc_interval_ms,
         } else gc_interval_ms;
-        return @min(@max(base, took_ms *| gc_rest), gc_anyway_ms);
+        // Put off by a change during the mark: tried again sooner.
+        const rest: i64 = if (result == .skipped) 5 else gc_rest;
+        return @min(@max(base, took_ms *| rest), gc_anyway_ms);
     }
 
     /// The store's thread: sorts old blocks once, then collects the blocks
@@ -1534,7 +1539,7 @@ pub const Node = struct {
     pub fn setResting(self: *Node, on: bool) void {
         self.discovery_node.setRole(net.discovery.rpc.Roles.resting, on);
         self.connection_manager.setResting(on);
-        if (self.swarm) |folder| folder.resting.store(on, .release);
+        if (self.swarm) |folder| folder.setResting(on);
         self.reconnect.greetAll();
     }
 
@@ -1721,7 +1726,7 @@ test "a collection rests in proportion to what it took" {
     try std.testing.expectEqual(Node.gc_busy_retry_ms, Node.gcPause(.not_ready, 10));
     // A backup device's: minutes of disk work, also when it was for nothing.
     try std.testing.expectEqual(@as(i64, 200 * min), Node.gcPause(.ran, 10 * min));
-    try std.testing.expectEqual(@as(i64, 200 * min), Node.gcPause(.skipped, 10 * min));
+    try std.testing.expectEqual(@as(i64, 200 * min), Node.gcPause(.skipped, 40 * min));
     try std.testing.expectEqual(Node.gc_anyway_ms, Node.gcPause(null, 10_000 * min));
 }
 

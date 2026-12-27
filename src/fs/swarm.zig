@@ -78,6 +78,12 @@ pub const SwarmFolder = struct {
     peers_synced: u32 = 0,
     peers_failed: u32 = 0,
     sync_interval_ns: u64 = 10 * std.time.ns_per_s,
+    /// See syncSoon.
+    sync_due: std.atomic.Value(bool) = .init(false),
+    /// What each phone at rest was last asked with: this device's digest and
+    /// the phone's. Not asked again before either changes. Guarded by
+    /// `sync_mutex`.
+    asked: std.AutoHashMapUnmanaged(NodeID, [2][32]u8) = .empty,
     /// Rounds are rarer (Node.setResting).
     resting: std.atomic.Value(bool) = .init(false),
     /// Serialises sync rounds (the loop and syncNow).
@@ -211,6 +217,7 @@ pub const SwarmFolder = struct {
         self.backup_enabled.store(false, .release);
         self.backed_up.deinit(self.allocator);
         self.recent_deletes.deinit(self.allocator);
+        self.asked.deinit(self.allocator);
         self.manifest.deinit();
         self.allocator.free(self.self_name);
         self.allocator.free(self.file_path);
@@ -346,7 +353,7 @@ pub const SwarmFolder = struct {
     }
 
     /// Writes the manifest if it changed and the last write was a second
-    /// ago or more; else the folder's thread writes it shortly (flushDue).
+    /// ago or more; else the folder's thread writes it shortly (loop).
     fn flushSave(self: *SwarmFolder) void {
         self.writeIfDirty(false);
     }
@@ -1217,7 +1224,29 @@ pub const SwarmFolder = struct {
 
     /// Adapter for discovery Node.swarm_source (GET_SWARM).
     pub fn source(self: *SwarmFolder) ShareSource {
-        return .{ .ctx = self, .listFn = encodeErased, .digestFn = digestErased };
+        return .{ .ctx = self, .listFn = encodeErased, .digestFn = digestErased, .newsFn = newsErased };
+    }
+
+    fn newsErased(ctx: *anyopaque) void {
+        const self: *SwarmFolder = @ptrCast(@alignCast(ctx));
+        self.syncSoon();
+    }
+
+    /// A sync round now instead of at its time.
+    pub fn syncSoon(self: *SwarmFolder) void {
+        self.sync_due.store(true, .release);
+        self.worker.wake();
+    }
+
+    /// `peer` answered a question; see `asked`.
+    fn noteAsked(self: *SwarmFolder, peer: NodeID, have: [32]u8, theirs: [32]u8) void {
+        if (self.asked.count() >= 256) self.asked.clearRetainingCapacity();
+        self.asked.put(self.allocator, peer, .{ have, theirs }) catch {};
+    }
+
+    /// At rest rounds are rarer; back from it one runs at once.
+    pub fn setResting(self: *SwarmFolder, on: bool) void {
+        if (self.resting.swap(on, .acq_rel) and !on) self.syncSoon();
     }
 
     fn digestErased(ctx: *anyopaque) [32]u8 {
@@ -1279,11 +1308,14 @@ pub const SwarmFolder = struct {
             };
             // Its pings say it has the same content: nothing to ask, so a
             // quiet swarm costs no traffic at all here.
-            if (bm.peerSwarmDigest(peer)) |theirs| if (std.mem.eql(u8, &theirs, &have)) {
+            const said = bm.peerSwarmDigest(peer);
+            const theirs = said orelse @as([32]u8, @splat(0));
+            const known = if (self.asked.get(peer)) |a| std.mem.eql(u8, &a[0], &have) and std.mem.eql(u8, &a[1], &theirs) else false;
+            if ((said != null and std.mem.eql(u8, &theirs, &have)) or (known and bm.leaveAlone(peer))) {
                 reached += 1;
                 merged_from += 1;
                 continue;
-            };
+            }
             const conn = bm.connectTo(peer) catch continue; // offline: not a failure
             defer conn.deinit();
             // Asked anyway, a peer with the same content answers with nothing.
@@ -1295,6 +1327,8 @@ pub const SwarmFolder = struct {
             defer self.allocator.free(bytes);
             reached += 1;
             if (bytes.len == 0) {
+                bm.notePeerSwarm(peer, have);
+                self.noteAsked(peer, have, theirs);
                 merged_from += 1;
                 continue;
             }
@@ -1302,6 +1336,7 @@ pub const SwarmFolder = struct {
                 failed += 1;
                 continue;
             };
+            self.noteAsked(peer, have, theirs);
             merged_from += 1;
         }
         var hooks: HookList = .{};
@@ -1438,7 +1473,7 @@ pub const SwarmFolder = struct {
             const pause = if (self.savePending()) @min(left, std.time.ms_per_s) else left;
             if (!self.worker.wait(pause * std.time.ns_per_ms)) return;
             self.flushSave();
-            if (sync.monotonicMillis() < next) continue;
+            if (!self.sync_due.swap(false, .acq_rel) and sync.monotonicMillis() < next) continue;
             const every_ns = self.sync_interval_ns * @as(u64, if (self.resting.load(.acquire)) 6 else 1);
             next = sync.monotonicMillis() + @as(i64, @intCast(every_ns / std.time.ns_per_ms));
             _ = self.syncNow() catch {};

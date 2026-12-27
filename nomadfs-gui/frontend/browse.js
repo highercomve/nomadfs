@@ -406,7 +406,7 @@ export function installBrowse({ setView, nodeState }) {
   });
   // Devices come and go (a phone wakes, a laptop rejoins): keep the drawer's
   // list current, and the Browse list when it shows the devices.
-  setInterval(() => { if (!polling) pollDevices(); }, 10000);
+  setInterval(() => { if (!polling) pollDevices(); }, 60000);
   // That asks every device. Which ones are connected, this one knows: a
   // change there is worth asking at once (the open map looks by itself).
   let connected = "";

@@ -162,6 +162,9 @@ pub const Session = struct {
     /// This device or the peer is a phone at rest: fewer PINGs, more
     /// patience.
     resting: std.atomic.Value(bool) = .init(false),
+    /// When that ended (monotonic ms): the silence before it is no sign of
+    /// a dead peer.
+    woke_ms: std.atomic.Value(i64) = .init(std.math.minInt(i64) / 2),
     /// When a frame last arrived (monotonic ms): written by the reader.
     last_rx_ms: std.atomic.Value(i64) = .init(0),
     /// When keepAlive last sent a PING; only keepAlive's caller touches it.
@@ -598,10 +601,18 @@ pub const Session = struct {
         const resting = self.resting.load(.monotonic);
         const idle_ms = if (resting) resting_idle_ms else keepalive_idle_ms;
         const idle = now_ms - self.last_rx_ms.load(.monotonic);
-        if (idle >= self.deadAfterMs()) return .dead;
+        // Just out of a rest, a healthy session may have been silent for
+        // longer than the usual limit: it is asked first.
+        const awake = now_ms - self.woke_ms.load(.monotonic);
+        if (idle >= self.deadAfterMs() and (resting or awake >= keepalive_dead_ms - keepalive_idle_ms)) return .dead;
         if (idle < idle_ms or now_ms - self.last_ping_ms < idle_ms) return .alive;
         self.last_ping_ms = now_ms;
         return .ping;
+    }
+
+    pub fn setResting(self: *Session, on: bool, now_ms: i64) void {
+        if (self.resting.load(.monotonic) and !on) self.woke_ms.store(now_ms, .monotonic);
+        self.resting.store(on, .monotonic);
     }
 
     pub fn deadAfterMs(self: *const Session) i64 {
@@ -1147,11 +1158,16 @@ test "keepalive: at rest it pings and gives up later" {
     const session = try Session.init(std.testing.allocator, network.Stream.init(&sink, &Sink.vtable), false);
     defer session.deinit();
     const t0 = session.last_rx_ms.load(.monotonic);
-    session.resting.store(true, .monotonic);
+    session.setResting(true, t0);
     try std.testing.expectEqual(Session.KeepAlive.alive, session.keepAliveState(t0 + keepalive_dead_ms));
     try std.testing.expectEqual(Session.KeepAlive.ping, session.keepAliveState(t0 + resting_idle_ms));
     try std.testing.expectEqual(Session.KeepAlive.dead, session.keepAliveState(t0 + resting_dead_ms));
-    // Back: the usual limits, at once.
-    session.resting.store(false, .monotonic);
-    try std.testing.expectEqual(Session.KeepAlive.dead, session.keepAliveState(t0 + keepalive_dead_ms));
+    // Back after 58 s of silence, as is normal at rest: it asks, and only no
+    // answer makes the peer a dead one.
+    const back = t0 + 58_000;
+    session.last_ping_ms = t0;
+    session.setResting(false, back);
+    try std.testing.expectEqual(Session.KeepAlive.ping, session.keepAliveState(back));
+    try std.testing.expectEqual(Session.KeepAlive.alive, session.keepAliveState(back + 1000));
+    try std.testing.expectEqual(Session.KeepAlive.dead, session.keepAliveState(back + keepalive_dead_ms - keepalive_idle_ms));
 }

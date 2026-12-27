@@ -827,6 +827,55 @@ test "a device at rest is left alone, still answers, and is told apart at once" 
     try Wait.until(dht, phone_id, false);
 }
 
+test "an edit reaches a device at rest at once, and it is not asked again for it" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dirs = [_][]const u8{ "test_edit_a", "test_edit_b" };
+    for (dirs) |d| std.Io.Dir.cwd().deleteTree(io, d) catch {};
+    defer for (dirs) |d| std.Io.Dir.cwd().deleteTree(io, d) catch {};
+    for (dirs) |d| try std.Io.Dir.cwd().createDirPath(io, d);
+    const cfg_paths = [_][]const u8{ "test_edit_a.conf", "test_edit_b.conf" };
+    defer cleanupFiles(io, &cfg_paths);
+    try writeConfig(cfg_paths[0], "a", 13240, "test_edit_a/data", "test_edit_a");
+    try writeConfig(cfg_paths[1], "phone", 13241, "test_edit_b/data", "test_edit_b");
+    const node_a = nomadfs_node_new("test_edit_a.conf".ptr) orelse return error.TestUnexpectedResult;
+    defer nomadfs_node_free(node_a);
+    const phone = nomadfs_node_new("test_edit_b.conf".ptr) orelse return error.TestUnexpectedResult;
+    defer nomadfs_node_free(phone);
+    try testing.expectEqual(nomadfs_ok, nomadfs_node_run(node_a));
+    try testing.expectEqual(nomadfs_ok, nomadfs_node_run(phone));
+    try testing.expectEqual(nomadfs_ok, nomadfs_node_bootstrap(phone, "tcp://127.0.0.1:13240".ptr));
+    const a = node_a.node.swarm.?;
+    const b = phone.node.swarm.?;
+    const Wait = struct {
+        fn step(from: anytype, to: anytype) !void {
+            for (0..600) |_| {
+                if (std.mem.eql(u8, &from.digestUnder(""), &to.digestUnder(""))) return;
+                nomadfs.sync.sleep(10 * std.time.ns_per_ms);
+            }
+            return error.TestTimeout;
+        }
+    };
+    const dht = node_a.node.discovery_node;
+    const phone_id = phone.node.connection_manager.node_id;
+    for (0..400) |_| {
+        if (dht.manager.isConnected(phone_id) and !a.awaitingFirstSync() and !b.awaitingFirstSync()) break;
+        nomadfs.sync.sleep(20 * std.time.ns_per_ms);
+    }
+    phone.node.setResting(true);
+    for (0..400) |_| if (!dht.leaveAlone(phone_id)) nomadfs.sync.sleep(10 * std.time.ns_per_ms);
+    try testing.expect(dht.leaveAlone(phone_id));
+
+    // The phone's own round is a minute away: a's question tells it.
+    try a.makeDir("", "Trip");
+    a.syncSoon();
+    try Wait.step(a, b);
+    // And a knows the phone has it now, or leaves it alone meanwhile.
+    _ = try a.syncNow();
+    const sent = node_a.node.connection_manager.trafficTotals().sent;
+    for (0..5) |_| _ = try a.syncNow();
+    try testing.expect(node_a.node.connection_manager.trafficTotals().sent - sent < 600);
+}
+
 test "mobile: two nodes put and retrieve a file through the C ABI" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const dirs = [_][]const u8{ "test_mobile_a", "test_mobile_b" };

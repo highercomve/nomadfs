@@ -248,6 +248,7 @@ pub fn Gossip(comptime Node: type) type {
             defer self.allocator.free(peers);
             var reached: usize = 0;
             for (peers) |peer| {
+                if (self.leaveAlone(peer.id)) continue; // it gets them when it pings
                 const conn = self.manager.connectToPeerMulti(peer.addresses[0..peer.addrs_count], self.swarm_key, peer.id) catch continue;
                 defer conn.deinit();
                 if ((pushAdmissions(self, conn) catch 0) > 0) reached += 1;
@@ -271,6 +272,7 @@ pub fn Gossip(comptime Node: type) type {
 
             var accepted: usize = 0;
             for (peers) |peer| {
+                if (self.leaveAlone(peer.id)) continue; // it gets them when it pings
                 const conn = self.manager.connectToPeerMulti(
                     peer.addresses[0..peer.addrs_count],
                     self.swarm_key,

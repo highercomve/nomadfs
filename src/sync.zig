@@ -130,7 +130,6 @@ pub fn sleep(nanoseconds: u64) void {
     }
 }
 
-/// Returns current Unix timestamp in seconds.
 /// A sleep that ends early when something happens, so that a background
 /// thread needs no timer of its own to notice it: a phone's processor only
 /// rests between timers.
@@ -270,6 +269,7 @@ pub fn nowSeconds() u64 {
     return std.math.cast(u64, timestamp()) orelse 0;
 }
 
+/// Returns current Unix timestamp in seconds.
 pub fn timestamp() i64 {
     const io = std.Io.Threaded.global_single_threaded.io();
     return std.Io.Clock.real.now(io).toSeconds();

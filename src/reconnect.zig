@@ -51,6 +51,8 @@ pub const Reconnect = struct {
     cut_off_since_ms: ?i64 = null,
     /// connection_manager.network_changes as last acted on.
     network_changes: u32 = 0,
+    /// connection_manager.lost as of the last round that answered it.
+    lost_seen: u32 = 0,
     /// When `known_peers` was last written (monotonic ms).
     saved_at_ms: i64 = 0,
 
@@ -281,12 +283,13 @@ pub const Reconnect = struct {
     /// slower, so a relay that is gone for good doesn't keep a phone awake;
     /// with no network at all, nothing is gained by trying sooner.
     fn nextRoundNs(self: *Reconnect) u64 {
+        const steady_ns = if (self.connection_manager.resting.load(.acquire)) resting_round_ns else round_ns;
         if (!self.cutOffFromAnchors()) {
             self.cut_off_since_ms = null;
-            return if (self.connection_manager.resting.load(.acquire)) resting_round_ns else round_ns;
+            return steady_ns;
         }
         var addrs: [4]net.compat.Address = undefined;
-        if (net.local_addrs.list(&addrs, 0) == 0) return round_ns;
+        if (net.local_addrs.list(&addrs, 0) == 0) return steady_ns;
         const now = sync.monotonicMillis();
         const since = self.cut_off_since_ms orelse blk: {
             self.cut_off_since_ms = now;
@@ -295,7 +298,7 @@ pub const Reconnect = struct {
         const cut_off_ms = now - since;
         if (cut_off_ms < 2 * std.time.ms_per_min) return cut_off_round_ns;
         if (cut_off_ms < 5 * std.time.ms_per_min) return 15 * std.time.ns_per_s;
-        return round_ns;
+        return steady_ns;
     }
 
     /// Has anchors and no connection to any of them.
@@ -429,7 +432,11 @@ pub const Reconnect = struct {
             // Refreshes both sides' routing tables and addresses, and keeps
             // a relayed connection from going idle.
             // A phone at rest is spared, unless this device has news.
-            if (!round.greeting and self.discovery_node.leaveAlone(d.entry.id)) return;
+            if (!round.greeting and self.discovery_node.leaveAlone(d.entry.id)) {
+                // A new connection doesn't know yet.
+                self.connection_manager.setPeerResting(d.entry.id, true);
+                return;
+            }
             self.discovery_node.ping(conn) catch {};
         }
 
@@ -612,16 +619,20 @@ pub const Reconnect = struct {
     /// come back in seconds, 3 s after the last round at least; at once when
     /// this device changed networks.
     fn sleepUntilNextRound(self: *Reconnect, total_ns: u64) enum { stopped, due, asked, new_network } {
-        const lost = self.connection_manager.lost.load(.monotonic);
         const began = sync.monotonicMillis();
         const end = began + @as(i64, @intCast(total_ns / std.time.ns_per_ms));
         while (true) {
             if (!self.isRunning()) return .stopped;
             if (self.networkChanged()) return .new_network;
             if (self.greet.swap(false, .acq_rel)) return .asked;
-            const until = if (self.connection_manager.lost.load(.monotonic) != lost) @min(end, began + 3000) else end;
+            // One lost during the round before counts too.
+            const lost = self.connection_manager.lost.load(.monotonic);
+            const until = if (lost != self.lost_seen) @min(end, began + 3000) else end;
             const left = until - sync.monotonicMillis();
-            if (left <= 0) return .due;
+            if (left <= 0) {
+                self.lost_seen = lost;
+                return .due;
+            }
             self.alarm.wait(@as(u64, @intCast(left)) * std.time.ns_per_ms);
         }
     }

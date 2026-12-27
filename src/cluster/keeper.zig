@@ -226,6 +226,7 @@ pub const Keeper = struct {
         while (self.worker.wait(pause)) : (pause = self.interval_ns) {
             // Woken for one of many files being added: one round for a few.
             sync.sleep(200 * std.time.ns_per_ms);
+            if (!self.worker.isRunning()) return;
             _ = self.round() catch |err| std.debug.print("keeper: round failed: {any}\n", .{err});
         }
     }

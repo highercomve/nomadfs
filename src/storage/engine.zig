@@ -304,6 +304,17 @@ pub const StorageEngine = struct {
         f.setTimestampsNow(io) catch {};
     }
 
+    /// Makes a kept block count as written now, so that a collection under
+    /// way spares it. False when it isn't kept here (any more).
+    pub fn refresh(self: *StorageEngine, cid: *const [32]u8) bool {
+        const hex_cid = std.fmt.bytesToHex(cid.*, .lower);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.rootHasLocked(&hex_cid)) return false;
+        self.touchLocked(self.root_dir, &hex_cid);
+        return true;
+    }
+
     pub const Freed = struct { blocks: u64 = 0, bytes: u64 = 0 };
 
     /// Guards a kept write until root publication. Take this before any

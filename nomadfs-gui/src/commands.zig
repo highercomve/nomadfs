@@ -144,6 +144,8 @@ pub var after_node_open: ?*const fn (node: *mobile.NodeHandle) void = null;
 
 /// The app is in the background (background.zig).
 var g_resting: std.atomic.Value(bool) = .init(false);
+/// Held to tell the node: of two changes in a row, the later one stays.
+var g_resting_mutex: nomadfs.sync.Mutex = .{};
 
 /// Tells the running node, and the next one opened. From the UI thread, which
 /// must not wait for the lock a starting node holds.
@@ -153,6 +155,8 @@ pub fn setResting(on: bool) void {
         fn run() void {
             const handle = mediaAcquire() orelse return;
             defer mediaRelease();
+            g_resting_mutex.lock();
+            defer g_resting_mutex.unlock();
             handle.node.setResting(g_resting.load(.acquire));
         }
     };

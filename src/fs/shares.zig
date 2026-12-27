@@ -245,6 +245,15 @@ pub const ShareIndex = struct {
     fn rescanOne(self: *ShareIndex, name: []const u8) u64 {
         self.scan_mutex.lock();
         defer self.scan_mutex.unlock();
+        // Files read before a restart are not read again. By the first scan,
+        // not at the node's start: seconds, for a million files.
+        if (!self.cache_loaded) {
+            self.scanner.loadCache() catch |err| {
+                if (err == error.ScanCancelled) return 0; // stopping
+                std.debug.print("share: no scan cache: {any}\n", .{err});
+            };
+            self.cache_loaded = true;
+        }
         const began = sync.monotonicMillis();
         const hashed_before = self.scanner.hash_ms;
         self.scanLocked(name);
@@ -260,15 +269,6 @@ pub const ShareIndex = struct {
 
     /// Caller holds `scan_mutex`.
     fn scanLocked(self: *ShareIndex, name: []const u8) void {
-        // Files read before a restart are not read again. By the first scan,
-        // not at the node's start: seconds, for a million files.
-        if (!self.cache_loaded) {
-            self.scanner.loadCache() catch |err| {
-                if (err == error.ScanCancelled) return; // stopping
-                std.debug.print("share: no scan cache: {any}\n", .{err});
-            };
-            self.cache_loaded = true;
-        }
         const snap = blk: {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -674,6 +674,59 @@ test "shares: folders in one that a scan had to skip are stored again" {
         var name: [80]u8 = undefined;
         const hex = std.fmt.bytesToHex(index.scanner.dirs.get(path).?.cid, .lower);
         try tmp.dir.access(io, try std.fmt.bufPrint(&name, "blocks/{s}", .{hex}), .{});
+    }
+}
+
+test "shares: a big file of a scan that failed is whole again after a collection" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const tree = @import("tree.zig");
+    var big: [3 << 20]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(7);
+    prng.random().bytes(&big);
+    // Left out with its folder, or seen by a scan that could not store its root.
+    for ([_]bool{ true, false }) |only_folder| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "docs/outer");
+        try tmp.dir.createDirPath(io, "blocks");
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+        const blocks = try std.fs.path.join(allocator, &.{ base, "blocks" });
+        defer allocator.free(blocks);
+        const docs = try std.fs.path.join(allocator, &.{ base, "docs" });
+        defer allocator.free(docs);
+        var store = try storage.engine.StorageEngine.init(allocator, blocks);
+        defer store.deinit();
+        const index = try ShareIndex.create(allocator, io, &store);
+        defer index.destroy();
+        try index.add("docs", docs);
+        for (0..200) |i| {
+            var name: [40]u8 = undefined;
+            const where = if (only_folder) "docs/outer" else "docs";
+            try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{s}/{d}", .{ where, i }), .data = "x" });
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = "docs/outer/big.bin", .data = &big });
+        // Room for the file's own parent, not for the folder of 200 files.
+        store.used_bytes = 0;
+        store.quota = 6000;
+        index.rescanAll();
+        store.quota = null;
+        try testing.expect(index.scanner.files_hashed > 200);
+        // The collection: what no published tree holds goes.
+        var dir = try tmp.dir.openDir(io, "blocks", .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |e| if (e.name.len == 64) try dir.deleteFile(io, e.name);
+
+        index.rescanAll();
+        const loader = tree.Loader.local(&store);
+        const outer = try tree.resolve(allocator, loader, index.shares.items[0].root.?, "outer/big.bin");
+        const out = try allocator.alloc(u8, big.len);
+        defer allocator.free(out);
+        try testing.expectEqual(big.len, try tree.readAt(allocator, loader, outer.cid, 0, out));
+        try testing.expectEqualSlices(u8, &big, out);
     }
 }
 
