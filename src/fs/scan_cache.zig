@@ -312,7 +312,7 @@ const Load = struct {
         const path = self.ix.below(data[3..end]) orelse return len;
         const name = std.fs.path.basename(path);
         const dir = std.fs.path.dirname(path) orelse "";
-        if (!std.mem.eql(u8, dir, self.last_dir.items)) {
+        if (self.folder == null or !std.mem.eql(u8, dir, self.last_dir.items)) {
             self.folder = self.ix.makeFolder(dir) catch |err| if (err == error.InvalidName) null else return err;
             self.last_dir.clearRetainingCapacity();
             try self.last_dir.appendSlice(self.allocator, dir);
@@ -491,6 +491,7 @@ test "scan cache: the old file for all folders is read by each one's first scan"
                 try list.appendSlice(testing.allocator, &testCid);
             }
         };
+        try Old.record(&w, tag_put, "/share/first", 6);
         try Old.record(&w, tag_put, "/share/a", 1);
         try Old.record(&w, tag_put, "/share/x/y/b", 2);
         try Old.record(&w, tag_put, "/shared/c", 3);
@@ -505,7 +506,8 @@ test "scan cache: the old file for all folders is read by each one's first scan"
         var cache = try t.load(&ix);
         defer ix.deinit();
         defer cache.close();
-        try testing.expectEqual(@as(u32, 2), ix.files.live);
+        try testing.expectEqual(@as(u32, 3), ix.files.live);
+        try Fixture.expect(&ix, "", "first", file_index.statHash(6, 20, 30, 40));
         try Fixture.expect(&ix, "", "a", file_index.statHash(5, 20, 30, 40));
         try Fixture.expect(&ix, "x/y", "b", file_index.statHash(2, 20, 30, 40));
         // The second time from its own file.
