@@ -108,6 +108,13 @@ Two devices on the same Wi-Fi therefore connect over the LAN even when the
 DHT also knows a public address. `PeerInfo.getBestAddress` uses the same
 order.
 
+A device that couldn't be reached isn't dialed again for 30 s, longer after
+each failure (2 min at most). The exception is the first 10 s after this
+device starts, wakes from rest or changes networks (`settling()`): it may not
+have found its way back yet, so a failed dial is tried again after 500 ms, and
+a read someone waits for keeps trying (`BlockManager.awaitHolder`) instead of
+failing at once.
+
 ## 5. The Reaper
 
 `runReaper` wakes every `reap_interval_ms = 10_000` and walks the pool:

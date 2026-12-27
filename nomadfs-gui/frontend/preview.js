@@ -91,6 +91,16 @@ function readFailure(err) {
   return /BlockNotFound/.test(String(err)) ? "This file's data isn't on any device you can reach" : errText(err);
 }
 
+/** The viewer when a file could not be read, with a way to try again. */
+function previewFailed(icon, err) {
+  const again = document.createElement("button");
+  again.type = "button";
+  again.className = "btn outlined";
+  again.textContent = "Try again";
+  again.addEventListener("click", () => { if (pv) showPreview(); });
+  return previewMessage(icon, `Preview failed: ${readFailure(err)}`, again);
+}
+
 async function streamPreview(entry, kind, token) {
   const session = pv;
   let url;
@@ -99,7 +109,7 @@ async function streamPreview(entry, kind, token) {
     // "Open in another app" works (Android's in-app scheme is WebView-only).
     url = await session.source.mediaUrl(entry, kind === "video" && !!nativeVideo);
   } catch (err) {
-    if (pv === session && pv && token === pv.token) previewMessage("file", `Preview failed: ${readFailure(err)}`);
+    if (pv === session && pv && token === pv.token) previewFailed("file", err);
     return;
   }
   if (pv !== session || !pv || token !== pv.token) return;
@@ -180,7 +190,7 @@ async function rawPreview(entry, token) {
     }
   } catch (err) {
     if (pv !== session || !pv || token !== pv.token) return;
-    return previewMessage("image", `Preview failed: ${readFailure(err)}`);
+    return previewFailed("image", err);
   }
   if (pv !== session || !pv || token !== pv.token) return;
   const el = document.createElement("img");
@@ -218,7 +228,7 @@ async function showPreview() {
       await session.source.load(session.index);
     } catch (err) {
       if (pv !== session || !pv || token !== pv.token) return;
-      return previewMessage("file", `Preview failed: ${readFailure(err)}`);
+      return previewFailed("file", err);
     }
     if (pv !== session || !pv || token !== pv.token) return;
   }
@@ -264,7 +274,7 @@ async function showPreview() {
       msg.querySelector("p").textContent = `Loading ${formatSize(offset)} of ${formatSize(total)}…`;
     }
   } catch (err) {
-    if (pv === session && pv && token === pv.token) previewMessage("file", `Preview failed: ${readFailure(err)}`);
+    if (pv === session && pv && token === pv.token) previewFailed("file", err);
     return;
   }
 

@@ -273,6 +273,23 @@ pub const BlockManager = struct {
         return self.net.connectToPeerMulti(peer.addresses[0..peer.addrs_count], self.dht_node.swarm_key, peer_id);
     }
 
+    /// After a read that reached none of `holders`: whether to try it again.
+    /// This device may be just back (an app reopened, another network) and
+    /// its connections with it in a moment, so this waits for one of them,
+    /// for the few seconds that lasts; at any other time it says no at once.
+    /// For reads someone waits for, not for background copies.
+    pub fn awaitHolder(self: *BlockManager, holders: []const NodeID, failure: anyerror) bool {
+        switch (failure) {
+            error.HoldersUnreachable, error.NoHolderAskable => {},
+            else => return false,
+        }
+        while (self.net.settling()) {
+            sync.sleep(200 * std.time.ns_per_ms);
+            for (holders) |peer| if (self.net.isConnected(peer) or !self.net.dialBackedOff(peer)) return true;
+        }
+        return false;
+    }
+
     // ---- What the folder layer (fs) asks of the network ----
 
     /// Every peer the routing table knows, and every device this one has a

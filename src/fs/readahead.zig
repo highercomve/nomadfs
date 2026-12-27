@@ -344,7 +344,12 @@ pub const ReadAhead = struct {
             }
             defer if (claimed) ra.finish(cid.*);
             if (try ra.store.get(cid, allocator)) |block| return @constCast(block.data);
-            return ra.fetch(self.root, cid.*, self.peers, allocator);
+            while (true) {
+                return ra.fetch(self.root, cid.*, self.peers, allocator) catch |err| {
+                    if (ra.block_manager.awaitHolder(self.peers, err)) continue;
+                    return err;
+                };
+            }
         }
     };
 };

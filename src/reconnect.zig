@@ -95,6 +95,7 @@ pub const Reconnect = struct {
     pub fn start(self: *Reconnect, peer_urls: [][]const u8, swarm_key: []const u8) !void {
         self.stop();
         self.running.store(true, .release);
+        self.connection_manager.settle();
         self.thread = try std.Thread.spawn(.{}, run, .{ self, peer_urls, swarm_key });
     }
 
@@ -275,6 +276,9 @@ pub const Reconnect = struct {
     const round_ns: u64 = 30 * std.time.ns_per_s;
     const resting_round_ns: u64 = 2 * std.time.ns_per_min;
     const cut_off_round_ns: u64 = 5 * std.time.ns_per_s;
+    /// While this device is just back (ConnectionManager.settling): what it
+    /// didn't reach in one round may answer in the next.
+    const settling_round_ns: u64 = 2 * std.time.ns_per_s;
     /// An anchor that doesn't answer is tried again at least this often.
     const anchor_redial_max_ms: i64 = 10 * std.time.ms_per_s;
 
@@ -283,6 +287,7 @@ pub const Reconnect = struct {
     /// slower, so a relay that is gone for good doesn't keep a phone awake;
     /// with no network at all, nothing is gained by trying sooner.
     fn nextRoundNs(self: *Reconnect) u64 {
+        if (self.redial.count() > 0 and self.connection_manager.settling()) return settling_round_ns;
         const steady_ns = if (self.connection_manager.resting.load(.acquire)) resting_round_ns else round_ns;
         if (!self.cutOffFromAnchors()) {
             self.cut_off_since_ms = null;
@@ -530,6 +535,10 @@ pub const Reconnect = struct {
             .stopped => {},
             .reached => _ = self.redial.remove(d.entry.id),
             .failed => {
+                if (self.connection_manager.settling()) {
+                    self.redial.put(self.allocator, d.entry.id, .{ .at_ms = now, .failures = 0 }) catch {};
+                    continue;
+                }
                 const failures = if (self.redial.get(d.entry.id)) |r| r.failures +| 1 else 1;
                 const backoff_ms = @min(@as(i64, 30_000) << @intCast(@min(failures - 1, 4)), 5 * 60_000);
                 const wait_ms = if (d.anchor) @min(backoff_ms, anchor_redial_max_ms) else backoff_ms;
@@ -624,7 +633,12 @@ pub const Reconnect = struct {
         while (true) {
             if (!self.isRunning()) return .stopped;
             if (self.networkChanged()) return .new_network;
-            if (self.greet.swap(false, .acq_rel)) return .asked;
+            if (self.greet.swap(false, .acq_rel)) {
+                // Awake again: what failed at rest, when the system may cut
+                // an app off, says nothing about the others.
+                if (!self.connection_manager.resting.load(.acquire)) self.forgetDialFailures();
+                return .asked;
+            }
             // One lost during the round before counts too.
             const lost = self.connection_manager.lost.load(.monotonic);
             const until = if (lost != self.lost_seen) @min(end, began + 3000) else end;

@@ -66,6 +66,9 @@ pub const ConnectionManager = struct {
     on_news: ?*sync.Alarm = null,
     /// This device rests (Node.setResting).
     resting: std.atomic.Value(bool) = .init(false),
+    /// Until when this device counts as just back (monotonic ms): see
+    /// `settling`.
+    settling_until: std.atomic.Value(i64) = .init(std.math.minInt(i64)),
     /// Counts the times this device joined another network (Node's
     /// maintenance loop reconnects at once).
     network_changes: std.atomic.Value(u32) = .init(0),
@@ -81,6 +84,9 @@ pub const ConnectionManager = struct {
 
     pub const max_dial_backoff = 64;
     const backoff_first_ms: i64 = 30 * std.time.ms_per_s;
+    /// The same while this device is `settling`, and how long that is.
+    const settling_backoff_ms: i64 = 500;
+    const settle_ms: i64 = 10 * std.time.ms_per_s;
     // Short: phones change networks, and a relay link drops on LTE.
     const backoff_max_ms: i64 = 2 * std.time.ms_per_min;
     const DialBackoff = struct {
@@ -322,17 +328,29 @@ pub const ConnectionManager = struct {
         self.handshakes.abortStranded();
         if (now == 0) return; // on none: nobody to dial yet
         std.debug.print("network: changed; reconnecting\n", .{});
+        self.settle();
         _ = self.network_changes.fetchAdd(1, .acq_rel);
         if (self.on_news) |news| news.ring();
     }
 
     /// This device rests, or no longer does: its connections with it.
     pub fn setResting(self: *ConnectionManager, on: bool) void {
-        self.resting.store(on, .release);
+        if (self.resting.swap(on, .acq_rel) and !on) self.settle();
         self.mutex.lock();
         for (self.connections.items) |mc| mc.conn.setResting(on or mc.peer_resting);
         self.mutex.unlock();
         self.alarm.ring();
+    }
+
+    /// This device just started, woke up or joined another network: for a
+    /// few seconds, a device that doesn't answer may be one it has yet to
+    /// find its way back to (through the relay, say).
+    pub fn settle(self: *ConnectionManager) void {
+        self.settling_until.store(sync.monotonicMillis() + settle_ms, .release);
+    }
+    /// Whether that is so now, and there is any use in waiting.
+    pub fn settling(self: *const ConnectionManager) bool {
+        return self.running.load(.acquire) and sync.monotonicMillis() < self.settling_until.load(.acquire);
     }
 
     /// `peer` rests, or no longer does.
@@ -811,6 +829,7 @@ pub const ConnectionManager = struct {
         defer self.mutex.unlock();
         if (self.network_changes.load(.acquire) != changes) return;
         const now = sync.monotonicMillis();
+        const settling_now = self.settling();
         // Its slot, else a free one, else the one that ends soonest.
         var slot = &self.dial_backoff[0];
         for (&self.dial_backoff) |*b| {
@@ -823,6 +842,11 @@ pub const ConnectionManager = struct {
         }
         const failures: u8 = if (slot.peer != null and slot.peer.?.eql(peer)) slot.failures +| 1 else 1;
         const shift: u6 = @intCast(@min(failures - 1, 5));
+        // Too early to tell: whoever reconnects must not find it given up on.
+        if (settling_now) {
+            slot.* = .{ .peer = peer, .failures = 0, .until_ms = now + settling_backoff_ms };
+            return;
+        }
         slot.* = .{ .peer = peer, .failures = failures, .until_ms = now + @min(backoff_first_ms << shift, backoff_max_ms) };
     }
 

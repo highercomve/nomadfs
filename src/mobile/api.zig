@@ -827,6 +827,70 @@ test "a device at rest is left alone, still answers, and is told apart at once" 
     try Wait.until(dht, phone_id, false);
 }
 
+test "a read just after the app is reopened waits for the device to be back" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dirs = [_][]const u8{ "test_back_a", "test_back_b" };
+    for (dirs) |d| std.Io.Dir.cwd().deleteTree(io, d) catch {};
+    defer for (dirs) |d| std.Io.Dir.cwd().deleteTree(io, d) catch {};
+    for (dirs) |d| try std.Io.Dir.cwd().createDirPath(io, d);
+    const cfg_paths = [_][]const u8{ "test_back_a.conf", "test_back_b.conf" };
+    defer cleanupFiles(io, &cfg_paths);
+    try writeConfig(cfg_paths[0], "a", 13250, "test_back_a/data", "test_back_a");
+    try writeConfig(cfg_paths[1], "phone", 13251, "test_back_b/data", "test_back_b");
+    const phone = nomadfs_node_new("test_back_b.conf".ptr) orelse return error.TestUnexpectedResult;
+    defer nomadfs_node_free(phone);
+    try testing.expectEqual(nomadfs_ok, nomadfs_node_run(phone));
+    const manager = phone.node.connection_manager;
+
+    const text = "\x00what a keeps";
+    const cid = nomadfs.storage.block.Block.new(text).cid;
+    var a_id: nomadfs.net.id.NodeID = undefined;
+    {
+        const node_a = nomadfs_node_new("test_back_a.conf".ptr) orelse return error.TestUnexpectedResult;
+        defer nomadfs_node_free(node_a);
+        a_id = node_a.node.connection_manager.node_id;
+        try node_a.node.block_manager.store.?.put(nomadfs.storage.block.Block.new(text));
+        try testing.expectEqual(nomadfs_ok, nomadfs_node_run(node_a));
+        try testing.expectEqual(nomadfs_ok, nomadfs_node_bootstrap(phone, "tcp://127.0.0.1:13250".ptr));
+        for (0..400) |_| {
+            if (manager.isConnected(a_id)) break;
+            nomadfs.sync.sleep(10 * std.time.ns_per_ms);
+        } else return error.TestTimeout;
+    }
+    phone.node.setResting(true);
+    for (0..400) |_| {
+        if (!manager.isConnected(a_id)) break;
+        nomadfs.sync.sleep(10 * std.time.ns_per_ms);
+    } else return error.TestTimeout;
+
+    var remote = nomadfs.fs.Remote{ .block_manager = phone.node.block_manager, .peer = a_id };
+    // At any other time a device that is away is told at once.
+    manager.settling_until.store(0, .release);
+    var began = nomadfs.sync.monotonicMillis();
+    try testing.expectError(error.HoldersUnreachable, remote.loader().load(&cid, testing.allocator));
+    try testing.expect(nomadfs.sync.monotonicMillis() - began < 1500);
+
+    const Late = struct {
+        fn start(out: *?*NodeHandle) void {
+            nomadfs.sync.sleep(1500 * std.time.ns_per_ms);
+            const node = nomadfs_node_new("test_back_a.conf".ptr) orelse return;
+            _ = nomadfs_node_run(node);
+            out.* = node;
+        }
+    };
+    var again: ?*NodeHandle = null;
+    phone.node.setResting(false);
+    const late = try std.Thread.spawn(.{}, Late.start, .{&again});
+    defer if (again) |node| nomadfs_node_free(node);
+    began = nomadfs.sync.monotonicMillis();
+    const read = remote.loader().load(&cid, testing.allocator);
+    late.join();
+    const bytes = try read;
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings(text, bytes);
+    try testing.expect(nomadfs.sync.monotonicMillis() - began < 6000);
+}
+
 test "an edit reaches a device at rest at once, and it is not asked again for it" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const dirs = [_][]const u8{ "test_edit_a", "test_edit_b" };

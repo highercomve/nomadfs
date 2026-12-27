@@ -40,7 +40,12 @@ pub const Source = struct {
 fn fetchFrom(block_manager: ?*cluster.BlockManager, root: ?tree.Cid, cid: *const tree.Cid, holders: []const NodeID, allocator: std.mem.Allocator) ![]u8 {
     const bm = block_manager orelse return error.PeerDown;
     const fetcher = &(bm.fetcher orelse return error.StorageDisabled);
-    return fetcher.fetch(&(root orelse cid.*), cid, holders, allocator);
+    while (true) {
+        return fetcher.fetch(&(root orelse cid.*), cid, holders, allocator) catch |err| {
+            if (bm.awaitHolder(holders, err)) continue;
+            return err;
+        };
+    }
 }
 
 /// Another device: its shares (GET_SHARES, meaning, so it is asked here),
