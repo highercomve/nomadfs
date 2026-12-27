@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const storage = @import("../storage/mod.zig");
+const sync = @import("../sync.zig");
 const codec = storage.dag.codec;
 const StorageEngine = storage.engine.StorageEngine;
 const Block = storage.block.Block;
@@ -46,6 +47,10 @@ const Remembered = struct {
     generation: u32 = 0,
 };
 
+/// The scan that last saw a folder stamps it last, after everything in it:
+/// what has the root's stamp was in the root's scan, which was finished.
+const RememberedDir = struct { cid: Cid, generation: u32 };
+
 /// Called during a long scan with a root of what has been scanned so far
 /// (partial directories included). An error aborts the scan.
 pub const Progress = struct {
@@ -69,6 +74,17 @@ pub const Scanner = struct {
     scratch: ?storage.dag.DagBuilder.Scratch = null,
     /// What `remembered` is saved to (loadCache).
     cache: ?ScanCache = null,
+    /// Absolute folder path -> its dir block. Unlike `remembered`, not saved.
+    dirs: std.StringHashMapUnmanaged(RememberedDir) = .empty,
+    /// Set for the next scan only (scan clears it): the root of the last
+    /// scan that is still served, so no collection drops its blocks. The dir
+    /// blocks that are the same as in it are not written again.
+    published: ?Cid = null,
+    /// `dirs` entries of this generation are part of `published`.
+    published_generation: ?u32 = null,
+    /// While this says true, a scan ends soon with error.ScanCancelled,
+    /// even in the middle of a file. What it hashed so far is remembered.
+    cancel: ?*const std.atomic.Value(bool) = null,
     /// The scan in progress, for `Remembered.generation`.
     generation: u32 = 0,
     /// Set for the next scan only (scan clears it).
@@ -81,6 +97,8 @@ pub const Scanner = struct {
     empty_dir: ?Cid = null,
     /// Files read and hashed (not reused), since init.
     files_hashed: u64 = 0,
+    /// How long reading and hashing them took, since init.
+    hash_ms: u64 = 0,
 
     const Frame = struct {
         name: []const u8,
@@ -131,6 +149,9 @@ pub const Scanner = struct {
             self.allocator.free(e.key_ptr.*);
         }
         self.remembered.deinit(self.allocator);
+        var dirs = self.dirs.keyIterator();
+        while (dirs.next()) |path| self.allocator.free(path.*);
+        self.dirs.deinit(self.allocator);
     }
 
     /// Builds the tree for the folder at `path` (absolute or cwd-relative).
@@ -138,6 +159,17 @@ pub const Scanner = struct {
         defer self.progress = null;
         defer self.frames.clearRetainingCapacity();
         defer if (self.target) |target| target.sweep();
+        // Why nothing with the root's stamp can have been collected: a scan
+        // stamps a folder once its block is stored and its parent will list
+        // it (one it leaves out is forgotten, forgetDirs), and the root last.
+        // So all of them hang from that root, which `published` says is
+        // still this share's, and a collection keeps what a share's root
+        // reaches. `published` must never be any other root.
+        self.published_generation = null;
+        if (self.published) |root| if (self.dirs.get(path)) |last| {
+            if (std.mem.eql(u8, &last.cid, &root)) self.published_generation = last.generation;
+        };
+        self.published = null;
         self.generation +%= 1;
         self.files_seen = 0;
         if (self.progress) |p| self.next_report_ns = now(self.io) + p.first_ns;
@@ -155,17 +187,55 @@ pub const Scanner = struct {
     /// Drops what's remembered under `root` that this scan didn't see
     /// (deleted or moved files).
     fn forgetUnseen(self: *Scanner, root: []const u8) void {
+        var dirs = self.dirs.iterator();
+        while (dirs.next()) |e| {
+            if (e.value_ptr.generation == self.generation or !isUnder(e.key_ptr.*, root)) continue;
+            self.allocator.free(e.key_ptr.*);
+            self.dirs.removeByPtr(e.key_ptr);
+        }
         var it = self.remembered.iterator();
         while (it.next()) |e| {
-            const path = e.key_ptr.*;
-            if (!std.mem.startsWith(u8, path, root)) continue;
-            if (root.len > 0 and !std.fs.path.isSep(root[root.len - 1]) and
-                (path.len == root.len or !std.fs.path.isSep(path[root.len]))) continue;
-            if (e.value_ptr.generation == self.generation) continue;
+            if (e.value_ptr.generation == self.generation or !isUnder(e.key_ptr.*, root)) continue;
             if (self.cache) |*c| c.drop(e.key_ptr.*) catch {};
             self.allocator.free(e.key_ptr.*);
             self.remembered.removeByPtr(e.key_ptr);
         }
+    }
+
+    fn isUnder(path: []const u8, root: []const u8) bool {
+        if (!std.mem.startsWith(u8, path, root)) return false;
+        return root.len == 0 or std.fs.path.isSep(root[root.len - 1]) or
+            (path.len > root.len and std.fs.path.isSep(path[root.len]));
+    }
+
+    /// Forgets the folder at `path` and those in it: this scan left it out,
+    /// so what it stored for them is part of no published tree, whatever
+    /// their stamps say, and may be collected.
+    fn forgetDirs(self: *Scanner, path: []const u8) void {
+        var dirs = self.dirs.iterator();
+        while (dirs.next()) |e| {
+            if (!std.mem.eql(u8, e.key_ptr.*, path) and !isUnder(e.key_ptr.*, path)) continue;
+            self.allocator.free(e.key_ptr.*);
+            self.dirs.removeByPtr(e.key_ptr);
+        }
+    }
+
+    /// Stores the dir block of the folder at `path`, unless the published
+    /// tree has the same one: a rescan of a big share that changed nothing
+    /// then writes nothing.
+    fn putDir(self: *Scanner, path: []const u8, block: Block) !void {
+        const kept = if (self.dirs.get(path)) |dir|
+            std.mem.eql(u8, &dir.cid, &block.cid) and self.published_generation == dir.generation
+        else
+            false;
+        if (!kept) try self.store.put(block);
+        // Only now that the store has it: a stamp stands for a block.
+        const gop = try self.dirs.getOrPut(self.allocator, path);
+        if (!gop.found_existing) gop.key_ptr.* = self.allocator.dupe(u8, path) catch |err| {
+            self.dirs.removeByPtr(gop.key_ptr);
+            return err;
+        };
+        gop.value_ptr.* = .{ .cid = block.cid, .generation = self.generation };
     }
 
     fn saveCache(self: *Scanner) void {
@@ -240,6 +310,7 @@ pub const Scanner = struct {
         var dir_names: std.ArrayList([]const u8) = .empty;
         var it = dir.iterate();
         while (try it.next(self.io)) |entry| {
+            try self.checkCancelled();
             if (!codec.isValidName(entry.name)) continue;
             var kind = entry.kind;
             if (kind == .unknown) {
@@ -266,6 +337,7 @@ pub const Scanner = struct {
         defer _ = self.frames.pop();
 
         for (file_names.items) |file_name| {
+            try self.checkCancelled();
             const child_path = try std.fs.path.join(arena, &.{ path, file_name });
             const built = self.scanFile(dir, file_name, child_path) catch |err| {
                 if (err == error.ScanCancelled) return err;
@@ -291,6 +363,7 @@ pub const Scanner = struct {
         }
 
         for (dir_names.items, 0..) |dir_name, i| {
+            try self.checkCancelled();
             next_dir = i + 1;
             const child_path = try std.fs.path.join(arena, &.{ path, dir_name });
             var sub = dir.openDir(self.io, dir_name, .{ .iterate = true, .follow_symlinks = false }) catch |err| {
@@ -303,6 +376,7 @@ pub const Scanner = struct {
                 error.ScanCancelled => return err,
                 else => {
                     std.debug.print("share: skipping {s}: {any}\n", .{ child_path, err });
+                    self.forgetDirs(child_path);
                     continue;
                 },
             };
@@ -316,13 +390,29 @@ pub const Scanner = struct {
             total += child.size;
         }
 
+        try self.checkCancelled();
         sortEntries(entries.items);
         const bytes = try codec.encodeDir(self.allocator, entries.items);
         defer self.allocator.free(bytes);
         const block = Block.new(bytes);
-        try self.store.put(block);
+        try self.putDir(path, block);
         return .{ .cid = block.cid, .size = total };
     }
+
+    fn checkCancelled(self: *const Scanner) error{ScanCancelled}!void {
+        if (self.cancel) |c| if (c.load(.acquire)) return error.ScanCancelled;
+    }
+
+    /// The file being hashed, until the scan is cancelled.
+    const HashReader = struct {
+        scanner: *const Scanner,
+        inner: FileReader,
+
+        pub fn read(self: *HashReader, dest: []u8) !usize {
+            try self.scanner.checkCancelled();
+            return self.inner.read(dest);
+        }
+    };
 
     const Built = struct { cid: Cid, size: u64, mtime: u64 };
 
@@ -356,6 +446,8 @@ pub const Scanner = struct {
     }
 
     fn hashFile(self: *Scanner, file: std.Io.File, stat: std.Io.File.Stat, full_path: []const u8) !Built {
+        const started = sync.monotonicMillis();
+        defer self.hash_ms += @intCast(@max(0, sync.monotonicMillis() - started));
         var leaves: std.ArrayList(filestore.Leaf) = .empty;
         defer leaves.deinit(self.allocator);
         var collector = LeafCollector{ .allocator = self.allocator, .leaves = &leaves };
@@ -368,7 +460,7 @@ pub const Scanner = struct {
             .leaf_sink = if (self.target != null) collector.sink() else null,
             .scratch = &self.scratch.?,
         };
-        var reader = FileReader{ .io = self.io, .file = file };
+        var reader = HashReader{ .scanner = self, .inner = .{ .io = self.io, .file = file } };
         const root = try builder.build(&reader);
         self.files_hashed += 1;
         defer self.allocator.free(root);
@@ -387,7 +479,7 @@ pub const Scanner = struct {
         };
         if (self.target) |target| try target.setFile(full_path, cid, self.generation, leaves.items);
         gop.value_ptr.* = .{
-            .size = reader.offset,
+            .size = reader.inner.offset,
             .mtime_ns = stat.mtime.nanoseconds,
             .ctime_ns = stat.ctime.nanoseconds,
             .inode = @intCast(stat.inode),
@@ -395,7 +487,7 @@ pub const Scanner = struct {
             .generation = self.generation,
         };
         if (self.cache) |*c| c.put(full_path, cacheEntry(gop.value_ptr.*)) catch {};
-        return .{ .cid = cid, .size = reader.offset, .mtime = mtimeSeconds(stat) };
+        return .{ .cid = cid, .size = reader.inner.offset, .mtime = mtimeSeconds(stat) };
     }
 
     /// The leaves of the file DAG at `root`, read from its parent blocks in

@@ -25,7 +25,10 @@ const tmp_name = "scan-cache.tmp";
 const header = "NOMADFS-SCAN-CACHE-2\n";
 const tag_put: u8 = 1;
 const tag_drop: u8 = 2;
-pub const max_cache_bytes = 64 * 1024 * 1024;
+/// Longest record: a put with the longest path.
+const max_record = 1 + 2 + std.math.maxInt(u16) + 8 + 8 + 8 + 8 + 32;
+/// How much of the file is read at once (records may straddle reads).
+const read_len = 1024 * 1024;
 
 pub const Entry = struct {
     size: u64,
@@ -56,35 +59,42 @@ pub const ScanCache = struct {
         errdefer file.close(io);
         var self = ScanCache{ .allocator = allocator, .io = io, .dir = dir, .file = file, .end = 0 };
 
-        const size = (try file.stat(io)).size;
-        if (size > max_cache_bytes) {
-            try file.setLength(io, 0);
-            try file.writePositionalAll(io, header, 0);
-            self.end = header.len;
-            return self;
-        }
-        const bytes = try allocator.alloc(u8, @intCast(size));
-        defer allocator.free(bytes);
-        const n = try file.readPositionalAll(io, bytes, 0);
-        const data = bytes[0..n];
-
-        if (data.len < header.len or !std.mem.eql(u8, data[0..header.len], header)) {
+        // In pieces: a big share's cache is hundreds of MB. No size is too
+        // big, or each start would hash every file of that share again;
+        // compaction keeps it in proportion to the files there are.
+        const buf = try allocator.alloc(u8, read_len + max_record);
+        defer allocator.free(buf);
+        var have: usize = try file.readPositionalAll(io, buf, 0);
+        if (have < header.len or !std.mem.eql(u8, buf[0..header.len], header)) {
             // New, or not ours (e.g. old cache version): start over.
             try file.setLength(io, 0);
             try file.writePositionalAll(io, header, 0);
             self.end = header.len;
             return self;
         }
-        var pos: usize = header.len;
-        while (parse(data[pos..])) |rec| {
+        // `buf[at..have]` is the file from `pos` on.
+        var pos: u64 = header.len;
+        var at: usize = header.len;
+        while (true) {
+            if (have - at < max_record and have == buf.len) {
+                std.mem.copyForwards(u8, buf, buf[at..have]);
+                have -= at;
+                at = 0;
+                have += try file.readPositionalAll(io, buf[have..], pos + have);
+            }
+            const rec = parse(buf[at..have]) orelse break;
             switch (rec.kind) {
                 .put => try visitor.put(rec.path, rec.entry),
                 .drop => try visitor.drop(rec.path),
             }
             pos += rec.len;
+            at += rec.len;
             self.records += 1;
         }
         self.end = pos;
+        // A torn record would be read again after a shorter one is written
+        // over it.
+        try file.setLength(io, pos);
         return self;
     }
 
@@ -137,21 +147,24 @@ pub const ScanCache = struct {
     /// yields `struct { path: []const u8, entry: Entry }`), then swaps it in.
     pub fn compact(self: *ScanCache, entries: anytype) !void {
         var it = entries;
-        var out: ScanCache = .{ .allocator = self.allocator, .io = self.io, .dir = self.dir, .file = undefined, .end = header.len };
+        var out: ScanCache = .{ .allocator = self.allocator, .io = self.io, .dir = self.dir, .file = undefined, .end = 0 };
         defer out.pending.deinit(self.allocator);
-        try out.pending.appendSlice(self.allocator, header);
-        while (it.next()) |e| try out.put(e.path, e.entry);
-
         {
-            var tmp = try self.dir.createFile(self.io, tmp_name, .{ .truncate = true });
-            defer tmp.close(self.io);
-            try tmp.writePositionalAll(self.io, out.pending.items, 0);
+            out.file = try self.dir.createFile(self.io, tmp_name, .{ .truncate = true });
+            defer out.file.close(self.io);
+            try out.pending.appendSlice(self.allocator, header);
+            while (it.next()) |e| {
+                try out.put(e.path, e.entry);
+                // In pieces: all of it can be hundreds of MB.
+                if (out.pending.items.len >= read_len) try out.flush();
+            }
+            try out.flush();
         }
         try self.dir.rename(tmp_name, self.dir, file_name, self.io);
         const new_file = try self.dir.createFile(self.io, file_name, .{ .truncate = false, .read = true });
         self.file.close(self.io);
         self.file = new_file;
-        self.end = out.pending.items.len;
+        self.end = out.end;
         self.records = out.records;
         self.pending.clearRetainingCapacity();
     }
@@ -256,6 +269,38 @@ test "scan cache: records survive a reopen, last one wins, torn tail ignored" {
     var reopened = try ScanCache.open(allocator, io, tmp.dir, &again);
     defer reopened.close();
     try testing.expectEqual(@as(u32, 2), again.map.count());
+}
+
+test "scan cache: one larger than a read loads whole" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const count = 12_000; // ~3.6 MB, records straddling every read
+    var name: [220]u8 = @splat('n');
+    var end: u64 = 0;
+    {
+        var none: TestMap = .{ .allocator = allocator };
+        defer none.deinit();
+        var cache = try ScanCache.open(allocator, io, tmp.dir, &none);
+        defer cache.close();
+        for (0..count) |i| {
+            _ = try std.fmt.bufPrint(&name, "/{d:0>8}", .{i});
+            try cache.put(name[0 .. 100 + i % 120], .{ .size = i, .mtime_ns = 1, .ctime_ns = 1, .inode = i, .cid = @splat(4) });
+        }
+        try cache.flush();
+        end = cache.end;
+    }
+    var seen: TestMap = .{ .allocator = allocator };
+    defer seen.deinit();
+    var cache = try ScanCache.open(allocator, io, tmp.dir, &seen);
+    defer cache.close();
+    try testing.expectEqual(@as(u64, count), cache.records);
+    try testing.expectEqual(end, cache.end);
+    try testing.expectEqual(@as(u32, count), seen.map.count());
+    _ = try std.fmt.bufPrint(&name, "/{d:0>8}", .{count - 1});
+    try testing.expectEqual(@as(u64, count - 1), seen.map.get(name[0 .. 100 + (count - 1) % 120]).?.size);
 }
 
 test "scan cache: compaction keeps only live entries" {

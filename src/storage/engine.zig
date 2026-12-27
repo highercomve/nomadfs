@@ -144,6 +144,14 @@ pub const StorageEngine = struct {
         return .{ .bytes = t.bytes, .blocks = t.blocks };
     }
 
+    /// Before reading a block's first byte only: the system would read ahead
+    /// (on a disk set up for it, the whole block), and a walk over every
+    /// block then reads the whole store from the disk.
+    fn noReadAhead(file: std.Io.File) void {
+        if (builtin.os.tag != .linux) return;
+        _ = std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.RANDOM);
+    }
+
     /// Whether `cid` is held here as a leaf (file data). Reads one byte, so a
     /// walk can skip the chunks it already has without reading them; they
     /// were verified when stored. Leaves of shared files count too.
@@ -157,6 +165,7 @@ pub const StorageEngine = struct {
                 self.cache_dir.openFile(io, &hex_cid, .{}) catch null;
             if (file) |f| {
                 defer f.close(io);
+                noReadAhead(f);
                 var tag: [1]u8 = undefined;
                 const n = f.readPositionalAll(io, &tag, 0) catch return false;
                 return n == 1 and tag[0] == @intFromEnum(dag_codec.Tag.leaf);
@@ -570,6 +579,7 @@ pub const StorageEngine = struct {
             else => return err,
         };
         defer file.close(io);
+        noReadAhead(file);
         var tag: [1]u8 = undefined;
         if (try file.readPositionalAll(io, &tag, 0) != 1) return error.CorruptBlock;
         if (tag[0] == 0) return .leaf; // dag codec: a leaf's tag

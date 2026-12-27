@@ -21,6 +21,8 @@ pub const Share = struct {
     /// publishes what it has scanned so far as it goes, so a large folder
     /// is listed (and filling in) within seconds.
     root: ?codec.Cid = null,
+    /// When it is next looked at (monotonic ms).
+    rest_until_ms: i64 = 0,
     /// The first scan is still running: `root` is partial.
     indexing: bool = false,
     size: u64 = 0,
@@ -62,11 +64,18 @@ pub const ShareIndex = struct {
     /// Serializes scans (the scanner's file cache is not shared).
     scan_mutex: sync.Mutex = .{},
     rescan_interval_ns: u64 = 30 * std.time.ns_per_s,
+    /// A rescan looks at every file. A share's pause after one is at least
+    /// this many times what it took, so that a share with a million files costs
+    /// about 2 % of a core and not a fifth; `rescan_max_ns` at most.
+    rescan_rest: u64 = 49,
+    rescan_max_ns: u64 = 10 * std.time.ns_per_min,
     /// How soon a first scan lists what it has, then how often it updates.
     progress_first_ns: u64 = 1 * std.time.ns_per_s,
     progress_interval_ns: u64 = 10 * std.time.ns_per_s,
     /// The background thread (sync.Worker); its loop watches worker.running.
     worker: sync.Worker = .{},
+    /// Ends the running scan, which may have hours to go (stop).
+    stopping: std.atomic.Value(bool) = .init(false),
     /// Names of the shares marked for backup (they go into the swarm
     /// folder, backup_import.zig), whether or not they are shared right
     /// now. Owned; guarded by `mutex`.
@@ -82,6 +91,7 @@ pub const ShareIndex = struct {
             .store = store,
         };
         store.external = self.files.external();
+        self.scanner.cancel = &self.stopping;
         // Remembered files are not re-read after a restart.
         self.scanner.loadCache() catch |err| std.debug.print("share: no scan cache: {any}\n", .{err});
         return self;
@@ -130,7 +140,9 @@ pub const ShareIndex = struct {
     /// folder is scanned before this returns, so it is listed right away.
     pub fn add(self: *ShareIndex, name: []const u8, path: []const u8) !void {
         try self.register(name, path);
-        self.rescanOne(name);
+        // From an earlier stop: the thread, if any, is over.
+        if (!self.worker.isRunning()) self.stopping.store(false, .release);
+        _ = self.rescanOne(name);
     }
 
     /// Records a share without scanning it: it is listed once the rescan
@@ -198,6 +210,12 @@ pub const ShareIndex = struct {
 
     /// Rescans every share; failures leave that share's previous root.
     pub fn rescanAll(self: *ShareIndex) void {
+        self.rescan(.all);
+    }
+
+    /// `.due`: only the shares whose pause is over (Share.rest_until_ms).
+    fn rescan(self: *ShareIndex, which: enum { all, due }) void {
+        const now = sync.monotonicMillis();
         var names: std.ArrayList([]const u8) = .empty;
         defer {
             for (names.items) |n| self.allocator.free(n);
@@ -207,6 +225,7 @@ pub const ShareIndex = struct {
             self.mutex.lock();
             defer self.mutex.unlock();
             for (self.shares.items) |s| {
+                if (which == .due and now < s.rest_until_ms) continue;
                 const copy = self.allocator.dupe(u8, s.name) catch continue;
                 names.append(self.allocator, copy) catch {
                     self.allocator.free(copy);
@@ -214,12 +233,33 @@ pub const ShareIndex = struct {
                 };
             }
         }
-        for (names.items) |n| self.rescanOne(n);
+        for (names.items) |n| {
+            if (self.stopping.load(.acquire)) return;
+            _ = self.rescanOne(n);
+        }
     }
 
-    fn rescanOne(self: *ShareIndex, name: []const u8) void {
+    /// Scans one share and sets its pause. Returns how many ms went into
+    /// looking at its files, which the next scan will take too, and not into
+    /// hashing the changed ones.
+    fn rescanOne(self: *ShareIndex, name: []const u8) u64 {
         self.scan_mutex.lock();
         defer self.scan_mutex.unlock();
+        const began = sync.monotonicMillis();
+        const hashed_before = self.scanner.hash_ms;
+        self.scanLocked(name);
+        const took: u64 = @intCast(@max(0, sync.monotonicMillis() - began));
+        const look_ms = took -| (self.scanner.hash_ms - hashed_before);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const at = self.indexOf(name);
+        if (at.found) self.shares.items[at.index].rest_until_ms =
+            sync.monotonicMillis() + @as(i64, @intCast(self.pauseAfter(look_ms) / std.time.ns_per_ms));
+        return look_ms;
+    }
+
+    /// Caller holds `scan_mutex`.
+    fn scanLocked(self: *ShareIndex, name: []const u8) void {
         const snap = blk: {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -237,6 +277,7 @@ pub const ShareIndex = struct {
                 .first = s.root == null or s.indexing,
                 .generation = s.generation,
                 .target = target,
+                .published = if (s.indexing) null else s.root,
             };
         };
         defer self.allocator.free(snap.path);
@@ -247,6 +288,7 @@ pub const ShareIndex = struct {
         }
 
         self.scanner.target = snap.target;
+        self.scanner.published = snap.published;
         defer self.scanner.target = null;
         var progress: ProgressCtx = .{ .index = self, .name = name, .generation = snap.generation };
         if (snap.first) self.scanner.progress = .{
@@ -257,6 +299,7 @@ pub const ShareIndex = struct {
         };
         const started = std.Io.Timestamp.now(self.io, .awake);
         const result = self.scanner.scan(snap.path) catch |err| {
+            if (self.stopping.load(.acquire)) return; // goes on at the next start
             std.debug.print("share '{s}': scan of {s} failed: {any}\n", .{ name, snap.path, err });
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -270,6 +313,7 @@ pub const ShareIndex = struct {
         defer self.mutex.unlock();
         const at = self.indexOf(name);
         if (!at.found) return; // removed while scanning
+        if (self.stopping.load(.acquire)) return;
         const share = &self.shares.items[at.index];
         if (share.generation != snap.generation or !std.mem.eql(u8, share.path, snap.path)) return; // changed or re-added while scanning
         if (snap.first) {
@@ -444,10 +488,13 @@ pub const ShareIndex = struct {
 
     /// Starts the periodic rescan thread (idempotent).
     pub fn start(self: *ShareIndex) !void {
+        self.stopping.store(false, .release);
         try self.worker.start(rescanLoop, .{self});
     }
 
+    /// Ends the thread at once, in the middle of a scan too.
     pub fn stop(self: *ShareIndex) void {
+        self.stopping.store(true, .release);
         self.worker.stop();
     }
 
@@ -461,14 +508,278 @@ pub const ShareIndex = struct {
             waited += step;
             if (waited < self.rescan_interval_ns) continue;
             waited = 0;
-            self.rescanAll();
+            self.rescan(.due);
         }
+    }
+
+    fn pauseAfter(self: *const ShareIndex, scan_ms: u64) u64 {
+        const rest = @min(scan_ms *| std.time.ns_per_ms *| self.rescan_rest, self.rescan_max_ns);
+        return @max(self.rescan_interval_ns, rest);
     }
 };
 
 fn nowSeconds(io: std.Io) u64 {
     const now = std.Io.Timestamp.now(io, .real);
     return @intCast(@max(0, @divFloor(now.nanoseconds, std.time.ns_per_s)));
+}
+
+test "shares: the pause between rescans grows with what one takes" {
+    var index: ShareIndex = undefined;
+    index.rescan_interval_ns = 30 * std.time.ns_per_s;
+    index.rescan_rest = 49;
+    index.rescan_max_ns = 10 * std.time.ns_per_min;
+    try std.testing.expectEqual(@as(u64, 30 * std.time.ns_per_s), index.pauseAfter(5));
+    try std.testing.expectEqual(@as(u64, 196 * std.time.ns_per_s), index.pauseAfter(4000));
+    try std.testing.expectEqual(@as(u64, 10 * std.time.ns_per_min), index.pauseAfter(std.math.maxInt(u64)));
+}
+
+test "shares: a slow share does not hold up the others" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "big", "small", "blocks" }) |d| try tmp.dir.createDirPath(io, d);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const blocks = try std.fs.path.join(allocator, &.{ base, "blocks" });
+    defer allocator.free(blocks);
+    var store = try storage.engine.StorageEngine.init(allocator, blocks);
+    defer store.deinit();
+    const index = try ShareIndex.create(allocator, io, &store);
+    defer index.destroy();
+    index.rescan_interval_ns = 0;
+    index.rescan_rest = 0;
+    for ([_][]const u8{ "big", "small" }) |name| {
+        const path = try std.fs.path.join(allocator, &.{ base, name });
+        defer allocator.free(path);
+        try index.add(name, path);
+    }
+    // "big" took long: it rests, "small" is looked at again.
+    index.shares.items[0].rest_until_ms = sync.monotonicMillis() + 60_000;
+    for ([_][]const u8{ "big/new", "small/new" }) |f| try tmp.dir.writeFile(io, .{ .sub_path = f, .data = "x" });
+    index.rescan(.due);
+    try testing.expectEqualStrings("big", index.shares.items[0].name);
+    try testing.expectEqual(@as(u64, 0), index.shares.items[0].files);
+    try testing.expectEqual(@as(u64, 1), index.shares.items[1].files);
+    index.rescanAll();
+    try testing.expectEqual(@as(u64, 1), index.shares.items[0].files);
+}
+
+test "shares: a rescan writes only the dir blocks that changed" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "docs/same");
+    try tmp.dir.createDirPath(io, "docs/moves");
+    try tmp.dir.createDirPath(io, "blocks");
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/same/a.txt", .data = "alpha" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const blocks = try std.fs.path.join(allocator, &.{ base, "blocks" });
+    defer allocator.free(blocks);
+    const docs = try std.fs.path.join(allocator, &.{ base, "docs" });
+    defer allocator.free(docs);
+    var store = try storage.engine.StorageEngine.init(allocator, blocks);
+    defer store.deinit();
+    const index = try ShareIndex.create(allocator, io, &store);
+    defer index.destroy();
+    try index.add("docs", docs);
+    const root = index.shares.items[0].root.?;
+
+    const Dir = struct {
+        // Whether the store has the block of the folder `path`; drops it.
+        fn take(ix: *ShareIndex, t: anytype, parent: []const u8, sub: []const u8) !bool {
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const path = if (sub.len == 0) parent else try std.fmt.bufPrint(&buf, "{s}/{s}", .{ parent, sub });
+            const hex = std.fmt.bytesToHex(ix.scanner.dirs.get(path).?.cid, .lower);
+            var name: [80]u8 = undefined;
+            t.dir.deleteFile(testing.io, try std.fmt.bufPrint(&name, "blocks/{s}", .{hex})) catch return false;
+            return true;
+        }
+    };
+    // Nothing changed: nothing is written, so what is taken stays away.
+    try testing.expect(try Dir.take(index, tmp, docs, "same"));
+    index.rescanAll();
+    try testing.expectEqual(root, index.shares.items[0].root.?);
+    try testing.expect(!try Dir.take(index, tmp, docs, "same"));
+    // A change writes that folder and the ones above it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/moves/b.txt", .data = "beta" });
+    index.rescanAll();
+    try testing.expect(!std.mem.eql(u8, &root, &index.shares.items[0].root.?));
+    try testing.expect(!try Dir.take(index, tmp, docs, "same"));
+    try testing.expect(try Dir.take(index, tmp, docs, "moves"));
+    try testing.expect(try Dir.take(index, tmp, docs, ""));
+    // Shared anew, its old blocks may have been collected: all are written.
+    try testing.expect(index.remove("docs"));
+    try index.add("docs", docs);
+    try testing.expect(try Dir.take(index, tmp, docs, "same"));
+    try testing.expect(try Dir.take(index, tmp, docs, ""));
+}
+
+test "shares: folders in one that a scan had to skip are stored again" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "docs/outer/inner");
+    try tmp.dir.createDirPath(io, "blocks");
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/outer/inner/a.txt", .data = "alpha" });
+    for (0..100) |i| {
+        var name: [40]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "docs/outer/{d}", .{i}), .data = "x" });
+    }
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const blocks = try std.fs.path.join(allocator, &.{ base, "blocks" });
+    defer allocator.free(blocks);
+    const docs = try std.fs.path.join(allocator, &.{ base, "docs" });
+    defer allocator.free(docs);
+    var store = try storage.engine.StorageEngine.init(allocator, blocks);
+    defer store.deinit();
+    const index = try ShareIndex.create(allocator, io, &store);
+    defer index.destroy();
+    try index.add("docs", docs);
+    const root = index.shares.items[0].root.?;
+
+    const inner = try std.fs.path.join(allocator, &.{ docs, "outer", "inner" });
+    defer allocator.free(inner);
+    const outer = std.fs.path.dirname(inner).?;
+
+    // Room for the new "inner" and the root, not for the big "outer": this
+    // scan leaves that one out. Then the collection drops "inner".
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/outer/inner/a.txt", .data = "beta" });
+    store.used_bytes = 0;
+    store.quota = 2000;
+    index.rescanAll();
+    store.quota = null;
+    try testing.expect(!std.mem.eql(u8, &root, &index.shares.items[0].root.?));
+    const Block = struct {
+        fn drop(t: anytype) !void {
+            var dir = try t.dir.openDir(testing.io, "blocks", .{ .iterate = true });
+            defer dir.close(testing.io);
+            var it = dir.iterate();
+            while (try it.next(testing.io)) |e| if (e.name.len == 64) try dir.deleteFile(testing.io, e.name);
+        }
+    };
+    try Block.drop(tmp);
+    // With room again, all of it is back: the published tree is whole.
+    index.rescanAll();
+    try testing.expect(index.scanner.dirs.contains(outer) and index.scanner.dirs.contains(inner));
+    for ([_][]const u8{ outer, inner }) |path| {
+        var name: [80]u8 = undefined;
+        const hex = std.fmt.bytesToHex(index.scanner.dirs.get(path).?.cid, .lower);
+        try tmp.dir.access(io, try std.fmt.bufPrint(&name, "blocks/{s}", .{hex}), .{});
+    }
+}
+
+test "shares: a new folder that could not be stored is stored by the next scan" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "docs");
+    try tmp.dir.createDirPath(io, "blocks");
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/a.txt", .data = "alpha" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const blocks = try std.fs.path.join(allocator, &.{ base, "blocks" });
+    defer allocator.free(blocks);
+    const docs = try std.fs.path.join(allocator, &.{ base, "docs" });
+    defer allocator.free(docs);
+    var store = try storage.engine.StorageEngine.init(allocator, blocks);
+    defer store.deinit();
+    const index = try ShareIndex.create(allocator, io, &store);
+    defer index.destroy();
+    try index.add("docs", docs);
+    // Full: neither the new folder nor the root can be stored, so the old
+    // root stays published, one scan behind.
+    try tmp.dir.createDirPath(io, "docs/new");
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/new/b.txt", .data = "beta" });
+    store.used_bytes = 0;
+    store.quota = 1;
+    index.rescanAll();
+    store.quota = null;
+    index.rescanAll();
+    const new = try std.fs.path.join(allocator, &.{ docs, "new" });
+    defer allocator.free(new);
+    var name: [80]u8 = undefined;
+    const hex = std.fmt.bytesToHex(index.scanner.dirs.get(new).?.cid, .lower);
+    try tmp.dir.access(io, try std.fmt.bufPrint(&name, "blocks/{s}", .{hex}), .{});
+}
+
+test "shares: hashing changed files does not lengthen the pause" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "docs");
+    try tmp.dir.createDirPath(io, "blocks");
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const blocks = try std.fs.path.join(allocator, &.{ base, "blocks" });
+    defer allocator.free(blocks);
+    const docs = try std.fs.path.join(allocator, &.{ base, "docs" });
+    defer allocator.free(docs);
+    var store = try storage.engine.StorageEngine.init(allocator, blocks);
+    defer store.deinit();
+    const index = try ShareIndex.create(allocator, io, &store);
+    defer index.destroy();
+    try index.add("docs", docs);
+    {
+        var big = try tmp.dir.createFile(io, "docs/big.bin", .{});
+        defer big.close(io);
+        try big.setLength(io, 256 << 20);
+    }
+    const look_ms = index.rescanOne("docs");
+    try testing.expectEqual(@as(u64, 1), index.scanner.files_hashed);
+    try testing.expect(index.scanner.hash_ms > 50 and look_ms * 5 < index.scanner.hash_ms);
+}
+
+test "shares: stop ends a scan under way, and the next one goes on from there" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "docs");
+    try tmp.dir.createDirPath(io, "blocks");
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/a.txt", .data = "alpha" });
+    {
+        // Sparse: hashing it takes far longer than this test waits.
+        var big = try tmp.dir.createFile(io, "docs/big.bin", .{});
+        defer big.close(io);
+        try big.setLength(io, 64 << 30);
+    }
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const blocks = try std.fs.path.join(allocator, &.{ base, "blocks" });
+    defer allocator.free(blocks);
+    const docs = try std.fs.path.join(allocator, &.{ base, "docs" });
+    defer allocator.free(docs);
+    var store = try storage.engine.StorageEngine.init(allocator, blocks);
+    defer store.deinit();
+    {
+        const index = try ShareIndex.create(allocator, io, &store);
+        defer index.destroy();
+        try index.register("docs", docs);
+        try index.start();
+        sync.sleep(300 * std.time.ns_per_ms);
+        const began = sync.monotonicMillis();
+        index.stop();
+        try testing.expect(sync.monotonicMillis() - began < 2000);
+        try testing.expect(index.shares.items[0].scan_error == null);
+    }
+    try tmp.dir.deleteFile(io, "docs/big.bin");
+    const index = try ShareIndex.create(allocator, io, &store);
+    defer index.destroy();
+    try index.add("docs", docs);
+    try testing.expectEqual(@as(u64, 1), index.shares.items[0].files);
 }
 
 test "shares: listing follows add, rescan and remove" {
