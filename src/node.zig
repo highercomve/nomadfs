@@ -169,7 +169,6 @@ pub const Node = struct {
                     std.debug.print("Share '{s}' unavailable: {any}\n", .{ share.name, err });
                 };
             }
-            if (cfg.shares.len > 0) try index.start();
             for (cfg.backup_shares) |name| try index.setBackup(name, true);
         }
 
@@ -1268,6 +1267,9 @@ pub const Node = struct {
         errdefer self.stopWebDavService();
         try self.connection_manager.start();
         try self.connection_manager.listen(cfg, running);
+        // Not before: it reads hundreds of MB for a share with a million
+        // files, and what a start reads itself would wait behind that.
+        if (self.shares) |index| if (cfg.shares.len > 0) try index.start();
         if (self.swarm_api) |api| api.setSave(.{ .ctx = self, .saveFn = saveFolderHook });
         if (self.keeper) |k| k.start() catch |err| std.debug.print("keeper: thread not started: {any}\n", .{err});
         // Every node with a target hosts the worker; which targets upload

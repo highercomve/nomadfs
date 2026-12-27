@@ -22,8 +22,8 @@ before 1.0, a minor version may break compatibility.
   minutes at most). Changes in such a folder show up that much later on other devices.
 - **Map** on the Browse page shows your paired devices at once, as *checking*, *connected* or
   *offline* with when they were last seen, instead of only the reachable ones.
-- A node with a big shared folder is reachable about 5 seconds sooner after a start: its index is
-  loaded once the node is up.
+- A node with a big shared folder is reachable seconds sooner after a start: its index is loaded once
+  the node is up.
 - Deleted files' blocks are collected after a file was deleted or replaced, not after every change,
   and at most a twentieth of the time. Freed space can take a few hours to come back on a device
   with a very large store.
