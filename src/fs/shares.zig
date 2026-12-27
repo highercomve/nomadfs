@@ -982,7 +982,8 @@ test "shares: incremental rescans reuse, replace and retire leaves" {
     try expectSharedLeaf(&index.files, &shared, sample[1 .. 1 + cut]);
     const table = index.files.tables.items[0];
     const revision = index.files.guard.revision;
-    try testing.expectEqual(@as(u32, 3), table.index.chunkCount());
+    // The one both have counts for each.
+    try testing.expectEqual(@as(u32, 4), table.index.chunkCount());
     index.rescanAll();
     try testing.expectEqual(revision, index.files.guard.revision);
     try testing.expectEqual(@as(u64, 2), index.scanner.files_hashed);
@@ -1002,7 +1003,7 @@ test "shares: incremental rescans reuse, replace and retire leaves" {
     try testing.expect(!index.files.has(&beta));
     try expectSharedLeaf(&index.files, &shared, sample[1 .. 1 + cut]);
     try testing.expectEqual(@as(u32, 2), table.index.chunkCount());
-    try testing.expectEqual(@as(u32, 0), table.index.chunks.live);
+    try testing.expectEqual(@as(u32, 0), table.index.groups.live);
 
     try testing.expect(index.remove("media"));
     try testing.expectEqual(@as(usize, 0), index.files.tables.items.len);

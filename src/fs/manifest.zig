@@ -57,7 +57,8 @@ pub const Entry = struct {
     size: u64 = 0,
     mtime: u64 = 0,
     version: Version,
-    history: [history_len]?Version = [_]?Version{null} ** history_len,
+    /// What this version replaced, the newest first. Most were never edited.
+    history: []const Version = &.{},
     deleted: bool = false,
     /// Nickname of the device that made this version (display only).
     author: []u8,
@@ -65,6 +66,7 @@ pub const Entry = struct {
     fn deinit(self: Entry, allocator: std.mem.Allocator) void {
         allocator.free(self.path);
         allocator.free(self.author);
+        allocator.free(self.history);
     }
 
     fn clone(self: Entry, allocator: std.mem.Allocator) !Entry {
@@ -72,6 +74,8 @@ pub const Entry = struct {
         out.path = try allocator.dupe(u8, self.path);
         errdefer allocator.free(out.path);
         out.author = try allocator.dupe(u8, self.author);
+        errdefer allocator.free(out.author);
+        out.history = try allocator.dupe(Version, self.history);
         return out;
     }
 
@@ -79,9 +83,7 @@ pub const Entry = struct {
     pub fn descendsFrom(self: Entry, v: Version) bool {
         if (self.version.eql(v)) return true;
         if (std.mem.eql(u8, &self.version.device, &v.device) and self.version.clock > v.clock) return true;
-        for (self.history) |h| {
-            if (h) |hv| if (hv.eql(v)) return true;
-        }
+        for (self.history) |h| if (h.eql(v)) return true;
         return false;
     }
 };
@@ -147,12 +149,14 @@ pub const Manifest = struct {
         self.clock = std.math.add(u64, self.clock, 1) catch return error.ClockExhausted;
         const version = Version{ .clock = self.clock, .device = device };
 
-        var history = [_]?Version{null} ** history_len;
+        var history: []Version = &.{};
         if (self.entries.get(path)) |old| {
             // The replaced version first, then its own history.
+            history = try self.allocator.alloc(Version, @min(1 + old.history.len, history_len));
             history[0] = old.version;
-            for (old.history[0 .. history_len - 1], 1..) |h, i| history[i] = h;
+            @memcpy(history[1..], old.history[0 .. history.len - 1]);
         }
+        errdefer self.allocator.free(history);
         const owned_path = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(owned_path);
         const owned_author = try self.allocator.dupe(u8, author[0..@min(author.len, max_author_len)]);
@@ -202,11 +206,7 @@ pub const Manifest = struct {
 
     fn mergeAt(self: *Manifest, incoming: Entry, depth: usize) anyerror!bool {
         if (incoming.version.clock > max_remote_clock) return false;
-        for (incoming.history) |maybe_h| {
-            if (maybe_h) |h| {
-                if (h.clock > max_remote_clock) return false;
-            }
-        }
+        for (incoming.history) |h| if (h.clock > max_remote_clock) return false;
         if (depth >= max_depth) return error.InvalidPath;
         if (!validPath(incoming.path)) return error.InvalidPath;
         self.observe(incoming.version);
@@ -247,7 +247,8 @@ pub const Manifest = struct {
         };
         self.allocator.free(moved.path);
         moved.path = conflict_path;
-        moved.history = [_]?Version{null} ** history_len;
+        self.allocator.free(moved.history);
+        moved.history = &.{};
         defer moved.deinit(self.allocator);
         _ = try self.mergeAt(moved, depth + 1);
         // `loser` may alias the entry at the path: move it first, then
@@ -382,11 +383,13 @@ pub const Manifest = struct {
             h.update(&num);
             std.mem.writeInt(u64, &num, e.mtime, .big);
             h.update(&num);
-            for ([_]?Version{e.version} ++ e.history) |maybe| {
-                const v = maybe orelse {
+            // As many places as there can be, the empty ones a zero each.
+            for (0..1 + history_len) |i| {
+                if (i > e.history.len) {
                     h.update(&.{0});
                     continue;
-                };
+                }
+                const v = if (i == 0) e.version else e.history[i - 1];
                 std.mem.writeInt(u64, &num, v.clock, .big);
                 h.update(&.{1});
                 h.update(&num);
@@ -408,7 +411,7 @@ pub const Manifest = struct {
         const wire = try arena.alloc(WireEntry, self.entries.count());
         for (self.entries.values(), wire) |e, *w| {
             var hist: std.ArrayList(WireVersion) = .empty;
-            for (e.history) |h| if (h) |hv| try hist.append(arena, .{ .c = hv.clock, .d = try hexDup(arena, &hv.device) });
+            for (e.history) |h| try hist.append(arena, .{ .c = h.clock, .d = try hexDup(arena, &h.device) });
             w.* = .{
                 .p = e.path,
                 .k = @intFromEnum(e.kind),
@@ -462,13 +465,15 @@ pub const Manifest = struct {
     pub fn mergeParsed(self: *Manifest, parsed: *const Parsed) usize {
         var changed: usize = 0;
         for (parsed.wire) |w| {
-            const entry = fromWire(w) catch continue;
+            var history: [history_len]Version = undefined;
+            const entry = fromWire(w, &history) catch continue;
             if (self.merge(entry) catch false) changed += 1;
         }
         return changed;
     }
 
-    fn fromWire(w: WireEntry) !Entry {
+    /// Borrows from `w` and `history`.
+    fn fromWire(w: WireEntry, history: *[history_len]Version) !Entry {
         if (w.v.c > max_remote_clock) return error.InvalidEntry;
         if (!validPath(w.p)) return error.InvalidPath;
         const kind = std.enums.fromInt(Kind, w.k) orelse return error.InvalidEntry;
@@ -482,9 +487,10 @@ pub const Manifest = struct {
             .author = @constCast(w.a[0..@min(w.a.len, max_author_len)]),
         };
         if (kind == .file and !w.x) e.cid = try parseHex32(w.h);
-        for (w.o[0..@min(w.o.len, history_len)], 0..) |h, i| {
+        e.history = history[0..@min(w.o.len, history_len)];
+        for (w.o[0..e.history.len], history[0..e.history.len]) |h, *to| {
             if (h.c > max_remote_clock) return error.InvalidEntry;
-            e.history[i] = .{ .clock = h.c, .device = try parseHex32(h.d) };
+            to.* = .{ .clock = h.c, .device = try parseHex32(h.d) };
         }
         return e;
     }

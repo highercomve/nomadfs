@@ -5,6 +5,8 @@
 //! - A name is kept once, without its path; a path is put together only when
 //!   a file is opened (locate).
 //! - A file of one chunk, as most are, is its own chunk record.
+//! - The chunks of a bigger file sit in groups, in the file's order, so their
+//!   offsets add up from their lengths and only the group names the file.
 //! - Records are addressed by number, in pages that never move. Growing adds
 //!   a page and copies nothing.
 //! - The hash tables are chains through the records and grow by one or two
@@ -56,7 +58,7 @@ pub const File = struct {
     folder: u32,
     name: u32 = none,
     next_name: u32 = none,
-    /// Length of its only chunk, or its first chunk's number. 0: it is empty,
+    /// Length of its only chunk, or its first group's number with chunk_bit. 0: it is empty,
     /// or came from the scan cache and its chunks are not known yet.
     leaves: u32 = 0,
     next: u32 = none,
@@ -65,20 +67,43 @@ pub const File = struct {
     seen: u32 = 0,
 };
 
-const Chunk = struct {
-    /// Half the CID: what is read is hashed and compared whole.
-    cid: [16]u8,
-    at: At align(4),
-    file: u32,
-    more: u32,
-    next: u32 = none,
-    same: u32 = none,
+/// What is compared of a CID: what is read is hashed and compared whole.
+const Key = u75;
+fn keyOf(cid: *const Cid) Key {
+    return @truncate(std.mem.readInt(u80, cid[0..10], .little));
+}
 
-    const At = packed struct(u64) { len: u21, offset: u43 };
+/// Chunks that follow each other in a file. A chunk's number is its group's
+/// times `each`, plus its place in it.
+const Group = struct {
+    file: u32,
+    /// The file's next group, with chunk_bit; 0: this is the last.
+    next: u32 = 0,
+    /// Where the first one starts in the file.
+    offset: u64 align(4),
+    chunks: [each]Chunk = @splat(.{}),
+
+    const each = 8;
+};
+
+const Chunk = struct {
+    next: u32 = none,
+    bits: [3]u32 = @bitCast(Bits{ .len = 0, .key = 0 }),
+
+    /// Without a length it is no chunk: `key` bytes that are left out here.
+    const Bits = packed struct(u96) { len: u21, key: Key };
+
+    fn get(c: *const Chunk) Bits {
+        return @bitCast(c.bits);
+    }
+    fn size(c: *const Chunk) u64 {
+        const b = c.get();
+        return if (b.len > 0) b.len else @intCast(b.key);
+    }
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Folder) == 48 and @sizeOf(File) == 68 and @sizeOf(Chunk) == 40);
+    std.debug.assert(@sizeOf(Folder) == 48 and @sizeOf(File) == 68 and @sizeOf(Group) == 16 + 16 * Group.each);
     // A name's length is one byte.
     std.debug.assert(codec.max_name_len == 255);
 }
@@ -206,8 +231,8 @@ const Heads = struct {
         const i = hash & mask;
         return self.at(if (i < self.len) i else i & (mask >> 1));
     }
-    /// One more bucket, split off an old one. Out of memory only makes the
-    /// chains longer. `view` has hashOf(id) and next(id).
+    /// One more bucket, split off an old one; both keep their order. Out of
+    /// memory only makes the chains longer. `view` has hashOf(id) and next(id).
     fn grow(self: *Heads, a: Allocator, view: anytype) void {
         if (self.len == 1 << 31) return;
         if (self.len / per_page == self.pages.items.len) {
@@ -219,13 +244,15 @@ const Heads = struct {
         self.at(new).* = none;
         var from = self.at(new - std.math.floorPowerOfTwo(u32, new));
         const to = self.at(new);
+        var last = to;
         while (from.* != none) {
             const id = from.*;
             const next = view.next(id);
             if (self.of(view.hashOf(id)) == to) {
                 from.* = next.*;
-                next.* = to.*;
-                to.* = id;
+                last.* = id;
+                last = next;
+                next.* = none;
             } else from = next;
         }
     }
@@ -266,7 +293,7 @@ pub const FileIndex = struct {
     root: []const u8,
     folders: Pool(Folder) = .{},
     files: Pool(File) = .{},
-    chunks: Pool(Chunk) = .{},
+    groups: Pool(Group) = .{},
     by_folder: Heads = .{},
     by_file: Heads = .{},
     by_cid: Heads = .{},
@@ -291,28 +318,36 @@ pub const FileIndex = struct {
             return nameHash(v.ix.files.at(id).folder, v.ix.files.nameOf(id));
         }
     };
+    /// A chain has every chunk, the newest first, and of the files that are
+    /// one chunk and the same one, the first: the others hang from it.
     const CidView = struct {
-        /// Twice as many: a CID that is not here costs one read, not two.
-        const buckets_each = 2;
+        const buckets_each = 1;
         ix: *const FileIndex,
-        fn cid(v: @This(), id: u32) *const [16]u8 {
-            return if (id & chunk_bit != 0) &v.ix.chunks.at(id ^ chunk_bit).cid else v.ix.files.at(id).cid[0..16];
+        fn chunk(v: @This(), id: u32) *Chunk {
+            return &v.group(id).chunks[(id ^ chunk_bit) % Group.each];
+        }
+        fn group(v: @This(), id: u32) *Group {
+            return v.ix.groups.at((id ^ chunk_bit) / Group.each);
+        }
+        fn key(v: @This(), id: u32) Key {
+            return if (id & chunk_bit != 0) v.chunk(id).get().key else keyOf(&v.ix.files.at(id).cid);
         }
         fn next(v: @This(), id: u32) *u32 {
-            return if (id & chunk_bit != 0) &v.ix.chunks.at(id ^ chunk_bit).next else &v.ix.files.at(id).next;
-        }
-        fn same(v: @This(), id: u32) *u32 {
-            return if (id & chunk_bit != 0) &v.ix.chunks.at(id ^ chunk_bit).same else &v.ix.files.at(id).same;
-        }
-        fn file(v: @This(), id: u32) u32 {
-            return if (id & chunk_bit != 0) v.ix.chunks.at(id ^ chunk_bit).file else id;
+            return if (id & chunk_bit != 0) &v.chunk(id).next else &v.ix.files.at(id).next;
         }
         fn hashOf(v: @This(), id: u32) u32 {
-            return std.mem.readInt(u32, v.cid(id)[0..4], .little);
+            return @truncate(v.key(id));
         }
-        fn find(v: @This(), key: *const [16]u8) u32 {
-            var id = v.ix.by_cid.of(std.mem.readInt(u32, key[0..4], .little)).*;
-            while (id != none) : (id = v.next(id).*) if (std.mem.eql(u8, v.cid(id), key)) break;
+        const Kind = enum { any, file, chunk };
+        fn find(v: @This(), wanted: Key, kind: Kind) u32 {
+            return v.findFrom(v.ix.by_cid.of(@truncate(wanted)).*, wanted, kind);
+        }
+        fn findFrom(v: @This(), start: u32, wanted: Key, kind: Kind) u32 {
+            var id = start;
+            while (id != none) : (id = v.next(id).*) {
+                if (kind != .any and (kind == .chunk) != (id & chunk_bit != 0)) continue;
+                if (v.key(id) == wanted) break;
+            }
             return id;
         }
     };
@@ -325,7 +360,7 @@ pub const FileIndex = struct {
         return ix;
     }
     pub fn deinit(ix: *FileIndex) void {
-        inline for (.{ "folders", "files", "chunks", "by_folder", "by_file", "by_cid" }) |f| @field(ix, f).deinit(ix.a);
+        inline for (.{ "folders", "files", "groups", "by_folder", "by_file", "by_cid" }) |f| @field(ix, f).deinit(ix.a);
     }
 
     pub fn findFolder(ix: *const FileIndex, parent: u32, name: []const u8) ?u32 {
@@ -360,7 +395,7 @@ pub const FileIndex = struct {
         const id = blk: {
             ix.guard.mutex.lock();
             defer ix.guard.mutex.unlock();
-            if (!isWhole(cid, leaves)) try ix.chunks.reserve(ix.a, leaves.len);
+            if (!isWhole(cid, leaves)) try ix.groups.reserve(ix.a, groupsFor(leaves));
             if (ix.findFile(folder, name)) |id| break :blk id;
             try ix.files.reserve(ix.a, 1);
             const id = ix.files.take(.{ .folder = folder });
@@ -383,15 +418,29 @@ pub const FileIndex = struct {
         if (!isWhole(cid, leaves)) {
             ix.guard.mutex.lock();
             defer ix.guard.mutex.unlock();
-            try ix.chunks.reserve(ix.a, leaves.len);
+            try ix.groups.reserve(ix.a, groupsFor(leaves));
         }
         ix.replace(id, cid, leaves);
     }
 
+    /// They come in the file's order.
     fn checkLeaves(leaves: []const Leaf) !void {
+        var end: u64 = 0;
         for (leaves) |l| {
-            if (l.offset > std.math.maxInt(@FieldType(Chunk.At, "offset")) or l.len > std.math.maxInt(@FieldType(Chunk.At, "len"))) return error.FileTooBig;
+            if (l.offset < end) return error.OutOfOrder;
+            if (l.len > std.math.maxInt(@FieldType(Chunk.Bits, "len"))) return error.FileTooBig;
+            end = std.math.add(u64, l.offset, l.len) catch return error.FileTooBig;
         }
+    }
+    /// The most groups `replace` takes: a place per chunk, and one per gap.
+    fn groupsFor(leaves: []const Leaf) usize {
+        var places = leaves.len;
+        var end: u64 = 0;
+        for (leaves) |l| {
+            places += @intFromBool(l.offset != end);
+            end = l.offset + l.len;
+        }
+        return std.math.divCeil(usize, places, Group.each) catch unreachable;
     }
 
     /// Whether the file is its own only chunk.
@@ -401,7 +450,7 @@ pub const FileIndex = struct {
 
     /// The old locations go and the new ones come, in batches: a reader in
     /// between finds one or the other, or misses. Cannot fail: the
-    /// caller has reserved the chunks.
+    /// caller has reserved the groups.
     fn replace(ix: *FileIndex, id: u32, cid: *const Cid, leaves: []const Leaf) void {
         while (ix.unlinkSome(id)) {}
         const file = ix.files.at(id);
@@ -415,31 +464,44 @@ pub const FileIndex = struct {
                 if (file.leaves > 0) ix.link(id);
             }
         }
-        var i = if (whole) 0 else leaves.len;
-        while (i > 0) {
+        if (whole) return;
+        const v = CidView{ .ix = ix };
+        var i: usize = 0;
+        var group: u32 = 0;
+        var used: u32 = Group.each;
+        var end: u64 = 0; // of what the groups tell so far
+        while (i < leaves.len) {
             ix.guard.mutex.lock();
             defer ix.guard.mutex.unlock();
-            const stop = i -| batch;
-            while (i > stop) {
-                i -= 1;
+            const stop = @min(i + batch, leaves.len);
+            while (i < stop) : (i += 1) {
                 const l = &leaves[i];
-                if (ix.holds(id, l.cid[0..16])) continue;
-                const c = ix.chunks.take(.{ .cid = l.cid[0..16].*, .at = .{ .len = @intCast(l.len), .offset = @intCast(l.offset) }, .file = id, .more = file.leaves }) | chunk_bit;
-                file.leaves = c;
-                ix.link(c);
+                const key = keyOf(&l.cid);
+                // Once per file is enough: a big empty image is the same
+                // chunk many thousand times. The newest is the first found.
+                const known = v.find(key, .chunk);
+                if (l.len == 0 or (known != none and v.group(known).file == id)) continue;
+                for (0..2) |_| {
+                    if (used == Group.each) {
+                        const new = ix.groups.take(.{ .file = id, .offset = end });
+                        (if (group == 0) &file.leaves else &ix.groups.at(group ^ chunk_bit).next).* = new | chunk_bit;
+                        group = new | chunk_bit;
+                        used = 0;
+                    }
+                    const c = &ix.groups.at(group ^ chunk_bit).chunks[used];
+                    const place = ((group ^ chunk_bit) * Group.each + used) | chunk_bit;
+                    used += 1;
+                    if (l.offset == end) {
+                        c.bits = @bitCast(Chunk.Bits{ .len = @intCast(l.len), .key = key });
+                        end += l.len;
+                        ix.by_cid.insert(ix.a, v, place);
+                        break;
+                    }
+                    c.bits = @bitCast(Chunk.Bits{ .len = 0, .key = l.offset - end });
+                    end = l.offset;
+                }
             }
         }
-    }
-
-    /// Whether the file being recorded has this chunk already. Once per file
-    /// is enough: a big empty image is the same chunk many thousand times.
-    fn holds(ix: *const FileIndex, id: u32, cid: *const [16]u8) bool {
-        const v = CidView{ .ix = ix };
-        const first = v.find(cid);
-        if (first == none) return false;
-        // `link` puts the newest right behind the first.
-        const newest = v.same(first).*;
-        return v.file(first) == id or (newest != none and v.file(newest) == id);
     }
 
     /// Takes up to `batch` of a file's locations away; true while there may be more.
@@ -454,45 +516,49 @@ pub const FileIndex = struct {
             file.leaves = 0;
             return false;
         }
-        for (0..batch) |_| {
-            const c = file.leaves;
-            if (c == 0) return false;
-            ix.unlink(c);
-            file.leaves = ix.chunks.at(c ^ chunk_bit).more;
-            ix.chunks.give(c ^ chunk_bit);
+        for (0..batch / Group.each) |_| {
+            const g = file.leaves;
+            if (g == 0) return false;
+            const group = ix.groups.at(g ^ chunk_bit);
+            for (&group.chunks, 0..) |*c, i| {
+                if (c.get().len > 0) ix.by_cid.remove(CidView{ .ix = ix }, ((g ^ chunk_bit) * Group.each + @as(u32, @intCast(i))) | chunk_bit);
+            }
+            file.leaves = group.next;
+            ix.groups.give(g ^ chunk_bit);
         }
         return true;
     }
 
-    /// The first location of a CID is in the hash chain; the others hang
-    /// from it in a list of their own, where `next` is the one before.
+    /// A file that is one chunk. The first with a CID is in the hash chain;
+    /// the others hang from it in a list, where `next` is the one before.
     fn link(ix: *FileIndex, id: u32) void {
         const v = CidView{ .ix = ix };
-        const first = v.find(v.cid(id));
+        const file = ix.files.at(id);
+        const first = v.find(v.key(id), .file);
         if (first == none) {
-            v.same(id).* = none;
+            file.same = none;
             return ix.by_cid.insert(ix.a, v, id);
         }
-        const after = v.same(first).*;
-        v.same(id).* = after;
-        v.next(id).* = first;
-        if (after != none) v.next(after).* = id;
-        v.same(first).* = id;
+        const after = ix.files.at(first).same;
+        file.same = after;
+        file.next = first;
+        if (after != none) ix.files.at(after).next = id;
+        ix.files.at(first).same = id;
     }
     fn unlink(ix: *FileIndex, id: u32) void {
         const v = CidView{ .ix = ix };
-        const after = v.same(id).*;
+        const file = ix.files.at(id);
+        const after = file.same;
         var p = ix.by_cid.of(v.hashOf(id));
         while (p.* != none and p.* != id) p = v.next(p.*);
         if (p.* == none) { // not the first of its CID
-            const before = v.next(id).*;
-            v.same(before).* = after;
-            if (after != none) v.next(after).* = before;
+            ix.files.at(file.next).same = after;
+            if (after != none) ix.files.at(after).next = file.next;
         } else if (after != none) {
-            v.next(after).* = v.next(id).*;
+            ix.files.at(after).next = file.next;
             p.* = after;
         } else {
-            p.* = v.next(id).*;
+            p.* = file.next;
             ix.by_cid.count -= 1;
         }
     }
@@ -507,10 +573,10 @@ pub const FileIndex = struct {
 
     /// Caller holds the lock.
     pub fn has(ix: *const FileIndex, cid: *const Cid) bool {
-        return (CidView{ .ix = ix }).find(cid[0..16]) != none;
+        return (CidView{ .ix = ix }).find(keyOf(cid), .any) != none;
     }
 
-    /// Chunks known, and records and bytes held, for logs and tests.
+    /// Chunks known, one in several big files once for each; for logs and tests.
     pub fn chunkCount(ix: *const FileIndex) u32 {
         return ix.by_cid.count;
     }
@@ -521,16 +587,24 @@ pub const FileIndex = struct {
     /// `locate`, good while the guard's revision stays. `none`: nowhere.
     /// Caller holds the lock, for these three.
     pub fn firstPlace(ix: *const FileIndex, cid: *const Cid) u32 {
-        return (CidView{ .ix = ix }).find(cid[0..16]);
+        const v = CidView{ .ix = ix };
+        const file = v.find(keyOf(cid), .file);
+        return if (file != none) file else v.find(keyOf(cid), .chunk);
     }
     pub fn nextPlace(ix: *const FileIndex, at: u32) u32 {
-        return (CidView{ .ix = ix }).same(at).*;
+        const v = CidView{ .ix = ix };
+        if (at & chunk_bit != 0) return v.findFrom(v.next(at).*, v.key(at), .chunk);
+        const same = ix.files.at(at).same;
+        return if (same != none) same else v.find(v.key(at), .chunk);
     }
     /// The place itself, its path in `buf`; null when that is too short.
     pub fn locate(ix: *const FileIndex, at: u32, buf: []u8) ?Location {
         if (at & chunk_bit == 0) return .{ .path = ix.pathOf(at, buf) orelse return null, .offset = 0, .len = ix.files.at(at).leaves };
-        const c = ix.chunks.at(at ^ chunk_bit);
-        return .{ .path = ix.pathOf(c.file, buf) orelse return null, .offset = c.at.offset, .len = c.at.len };
+        const v = CidView{ .ix = ix };
+        const group = v.group(at);
+        var offset = group.offset;
+        for (group.chunks[0 .. (at ^ chunk_bit) % Group.each]) |*c| offset += c.size();
+        return .{ .path = ix.pathOf(group.file, buf) orelse return null, .offset = offset, .len = v.chunk(at).get().len };
     }
 
     /// The file's length if it is its own only chunk, else 0.
@@ -602,8 +676,10 @@ pub const FileIndex = struct {
     /// Ends a scan: what it did not see goes, and what is in a folder it left
     /// out (stamp 0). `dropped.drop(ix, id)` is told of each file.
     pub fn forgetUnseen(ix: *FileIndex, generation: u32, dropped: anytype) void {
-        for (0..ix.files.len) |i| {
-            const id: u32 = @intCast(i);
+        // The last first: its chunks are likely the first in their chains.
+        var id = ix.files.len;
+        while (id > 0) {
+            id -= 1;
             const f = ix.files.at(id);
             if (f.name == none) continue;
             if (f.seen == generation and ix.folders.at(f.folder).stamp == generation) continue;
@@ -611,12 +687,12 @@ pub const FileIndex = struct {
             ix.removeFile(id);
         }
         for (1..ix.folders.len) |i| {
-            const id: u32 = @intCast(i);
-            if (!ix.folders.isLive(id) or ix.folders.at(id).stamp == generation) continue;
+            const folder: u32 = @intCast(i);
+            if (!ix.folders.isLive(folder) or ix.folders.at(folder).stamp == generation) continue;
             ix.guard.mutex.lock();
             defer ix.guard.mutex.unlock();
-            ix.by_folder.remove(FolderView{ .ix = ix }, id);
-            ix.folders.give(id);
+            ix.by_folder.remove(FolderView{ .ix = ix }, folder);
+            ix.folders.give(folder);
         }
         // Out of memory: it stays as it is until the next time.
         if (ix.sparse()) ix.rebuild() catch {};
@@ -629,8 +705,8 @@ pub const FileIndex = struct {
                 return n * @sizeOf(@TypeOf(p.at(0).*));
             }
         }.of;
-        const used = bytes(ix.files, ix.files.live) + bytes(ix.folders, ix.folders.live) + bytes(ix.chunks, ix.chunks.live);
-        const held = (ix.files.pages.items.len + ix.folders.pages.items.len + ix.chunks.pages.items.len) * page_bytes;
+        const used = bytes(ix.files, ix.files.live) + bytes(ix.folders, ix.folders.live) + bytes(ix.groups, ix.groups.live);
+        const held = (ix.files.pages.items.len + ix.folders.pages.items.len + ix.groups.pages.items.len) * page_bytes;
         return held > 4 * page_bytes and used < held / 2;
     }
 
@@ -662,11 +738,16 @@ pub const FileIndex = struct {
             var c = f.leaves;
             if (c != 0 and c & chunk_bit == 0) try leaves.append(ix.a, .{ .cid = f.cid, .offset = 0, .len = c });
             while (c & chunk_bit != 0) {
-                const chunk = ix.chunks.at(c ^ chunk_bit);
-                var cid: Cid = @splat(0);
-                cid[0..16].* = chunk.cid;
-                try leaves.append(ix.a, .{ .cid = cid, .offset = chunk.at.offset, .len = chunk.at.len });
-                c = chunk.more;
+                const group = ix.groups.at(c ^ chunk_bit);
+                var offset = group.offset;
+                for (&group.chunks) |*chunk| {
+                    const what = chunk.get();
+                    var cid: Cid = @splat(0);
+                    std.mem.writeInt(u80, cid[0..10], what.key, .little);
+                    if (what.len > 0) try leaves.append(ix.a, .{ .cid = cid, .offset = offset, .len = what.len });
+                    offset += chunk.size();
+                }
+                c = group.next;
             }
             _ = try out.setFile(map[f.folder], ix.files.nameOf(@intCast(i)), f.stat, &f.cid, f.seen, leaves.items);
         }
@@ -823,7 +904,7 @@ fn run(seed: u64, a: std.mem.Allocator, failing: ?*std.testing.FailingAllocator)
     var d: Drop = .{};
     ix.forgetUnseen(gen, &d);
     try testing.expectEqual(@as(u32, 0), ix.files.live);
-    try testing.expectEqual(@as(u32, 0), ix.chunks.live);
+    try testing.expectEqual(@as(u32, 0), ix.groups.live);
     try testing.expectEqual(@as(u32, 1), ix.folders.live);
     try testing.expectEqual(@as(u32, 0), ix.by_cid.count);
     try testing.expectEqual(@as(u32, 0), ix.by_file.count);
@@ -928,11 +1009,49 @@ test "file index: a file of one chunk many times over survives a rebuild" {
     var leaves: [3000]Leaf = undefined;
     for (&leaves, 0..) |*l, i| l.* = .{ .cid = cidOf(1), .offset = i * 10, .len = 10 };
     _ = try ix.setFile(0, "image", 1, &cidOf(2), 1, &leaves);
-    try testing.expectEqual(@as(u32, 1), ix.chunks.live);
+    try testing.expectEqual(@as(u32, 1), ix.groups.live);
     try ix.rebuild();
     var buf: [40]u8 = undefined;
     try testing.expectEqualStrings("/r/image", ix.locate(ix.firstPlace(&cidOf(1)), &buf).?.path);
     try testing.expect(!ix.has(&cidOf(2)));
+}
+
+test "file index: a chunk in many big files, found in each at its offset" {
+    var guard: Guard = .{};
+    var ix = try FileIndex.init(testing.allocator, &guard, "/r");
+    defer ix.deinit();
+    // In each: an own chunk, one all have, that one again, and a last one
+    // past 2 TB. And a file that is only the one all have.
+    const far = 1 << 41;
+    const shared = cidOf(1);
+    var nb: [8]u8 = undefined;
+    for (0..200) |i| {
+        const leaves = [_]Leaf{
+            .{ .cid = cidOf(1000 + i), .offset = 0, .len = 7 },
+            .{ .cid = shared, .offset = 7, .len = 1 << 20 },
+            .{ .cid = shared, .offset = 7 + (1 << 20), .len = 1 << 20 },
+            .{ .cid = cidOf(2000 + i), .offset = far, .len = 9 },
+        };
+        _ = try ix.setFile(0, try std.fmt.bufPrint(&nb, "{d}", .{i}), 1, &cidOf(3000 + i), 1, &leaves);
+    }
+    const small = try ix.setFile(0, "small", 1, &shared, 1, &.{.{ .cid = shared, .offset = 0, .len = 1 << 20 }});
+    ix.removeFile(ix.findFile(0, "100").?);
+    for (0..2) |_| {
+        var buf: [40]u8 = undefined;
+        var places: usize = 0;
+        var place = ix.firstPlace(&shared);
+        try testing.expectEqualStrings("/r/small", ix.locate(place, &buf).?.path);
+        while (place != none) : (place = ix.nextPlace(place)) places += 1;
+        try testing.expectEqual(@as(usize, 200), places);
+        try testing.expectEqual(@as(u64, 7), ix.locate(ix.nextPlace(ix.firstPlace(&shared)), &buf).?.offset);
+        const last = ix.locate(ix.firstPlace(&cidOf(2150)), &buf).?;
+        try testing.expectEqualStrings("/r/150", last.path);
+        try testing.expectEqual(@as(u64, far), last.offset);
+        try testing.expect(!ix.has(&cidOf(2100)));
+        try ix.rebuild();
+    }
+    ix.removeFile(ix.findFile(0, "small") orelse small);
+    try testing.expect(ix.has(&shared));
 }
 
 test "file index: a stat hash never changes" {
@@ -956,9 +1075,10 @@ test "file index: paths, and what is refused" {
     var buf: [262]u8 = undefined;
     try testing.expectEqualStrings("/r/a/b/" ++ long, ix.locate(ix.firstPlace(&c), &buf).?.path);
     try testing.expectEqual(null, ix.locate(ix.firstPlace(&c), buf[0..261]));
-    // Past what a chunk record holds: refused, and what was there stays.
-    const two = [_]Leaf{ .{ .cid = cidOf(2), .offset = 0, .len = 5 }, .{ .cid = cidOf(4), .offset = 9 << 40, .len = 5 } };
+    // Past what a chunk record holds, or out of order: refused, and what was there stays.
+    const two = [_]Leaf{ .{ .cid = cidOf(2), .offset = 0, .len = 5 }, .{ .cid = cidOf(4), .offset = 5, .len = 1 << 21 } };
     try testing.expectError(error.FileTooBig, ix.setFile(deep, &long, 2, &cidOf(5), 1, &two));
+    try testing.expectError(error.OutOfOrder, ix.setFile(deep, &long, 2, &cidOf(5), 1, &.{ two[0], two[0] }));
     try testing.expect(ix.has(&c) and !ix.has(&cidOf(2)));
     try testing.expectEqual(@as(u64, 1), ix.files.at(id).stat);
 }

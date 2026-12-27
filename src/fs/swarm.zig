@@ -985,7 +985,7 @@ pub const SwarmFolder = struct {
             if (e.deleted or e.kind != .file) continue;
             var linked = e.version.eql(before);
             for (e.history) |h| {
-                if (h) |hv| linked = linked or hv.eql(before);
+                linked = linked or h.eql(before);
             }
             if (linked) try out.append(arena, try arena.dupe(u8, e.path));
         }

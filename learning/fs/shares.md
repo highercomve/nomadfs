@@ -116,11 +116,16 @@ that never move, each name kept once without its path, found through hash chains
 at a time. One scanner thread changes it, a short locked step at a time, so readers can look blocks up
 during a scan. A path is only put together when a file is opened.
 
+A file of one chunk is its own chunk record. The chunks of a bigger file sit eight to a group, 16 bytes
+each (75 bits of the CID, the length, the next in the hash chain), so a chunk costs about 22 bytes in
+all: its offset is the group's plus the lengths before it. 75 bits are enough to find a chunk, since
+what is read is hashed and compared whole.
+
 The filestore plugs into the engine through `StorageEngine.External { getFn, hasFn }`
 (`src/storage/engine.zig`): when `get` finds no block file for a CID it asks the filestore, which
 reads the bytes from the original file **and re-hashes them**. If the file changed since the scan,
 the hash no longer matches and the block reads as missing, never as wrong data; the next rescan
-records the new content. Identical chunks in several files map to one entry ("any copy serves").
+records the new content. A chunk in several files is found in each ("any copy serves").
 
 Peers fetch shared files with the same `GET_BLOCK` as anything else; they can't tell a filestore
 block from a stored one.

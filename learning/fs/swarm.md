@@ -23,7 +23,7 @@ pub const Entry = struct {
     kind: Kind,                                   // .file or .dir
     cid: Cid, size: u64, mtime: u64,              // files: the content's root CID
     version: Version,
-    history: [history_len]?Version,               // the last 8 versions it replaced
+    history: []const Version = &.{},              // the last 8 versions it replaced, newest first
     deleted: bool = false,                        // tombstone
     author: []u8,                                 // nickname, display only
 };

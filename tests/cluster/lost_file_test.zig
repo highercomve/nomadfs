@@ -128,7 +128,17 @@ const Net = struct {
         errdefer self.reader.destroy();
         try self.phone.makePhone(self.share_dir);
 
-        // Everyone pings everyone: each learns the others' addresses and roles.
+        try self.pingAll();
+
+        try self.backup.swarm.setBackup(true);
+        self.backup.swarm.lost_rounds = 3;
+        self.backup.swarm.lost_span_ms = 0; // each test sets what it checks
+        return self;
+    }
+
+    /// Everyone pings everyone: each learns the others' addresses, roles and
+    /// what their swarm folders hold now.
+    fn pingAll(self: *Net) !void {
         const all = [_]*Node{ self.phone, self.backup, self.reader };
         for (all) |from| for (all) |to| {
             if (from == to) continue;
@@ -137,11 +147,6 @@ const Net = struct {
             try from.dht.ping(conn);
         };
         nomadfs.sync.sleep(200 * std.time.ns_per_ms);
-
-        try self.backup.swarm.setBackup(true);
-        self.backup.swarm.lost_rounds = 3;
-        self.backup.swarm.lost_span_ms = 0; // each test sets what it checks
-        return self;
     }
 
     fn destroy(self: *Net) void {
@@ -280,6 +285,9 @@ test "lost file: a photo deleted on the phone before the backup copied it is rem
     try testing.expectEqual(@as(usize, 0), b.swarm.backupStatus().backed_up);
 
     // The tombstone reaches the phone and the reader; nothing comes back.
+    // A device that said it has the same is not asked again before its next
+    // ping says otherwise.
+    try net.pingAll();
     try net.sync(net.phone);
     try net.sync(net.reader);
     try testing.expect(!net.live(net.phone));
