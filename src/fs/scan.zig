@@ -76,8 +76,8 @@ pub const Scanner = struct {
     cancel: ?*const std.atomic.Value(bool) = null,
     /// The number of the scan in progress; never 0, which stands for none.
     generation: u32 = 0,
-    /// Folders stamped, since init.
-    stamped: u64 = 0,
+    /// The folders this scan has stamped, in order.
+    stamped: std.ArrayList(u32) = .empty,
     /// The block of an empty file is stored, and this scan has said so.
     empty_kept: bool = false,
     /// Another share has some of the same files (Filestore.elsewhere).
@@ -112,6 +112,7 @@ pub const Scanner = struct {
 
     pub fn deinit(self: *Scanner) void {
         self.frames.deinit(self.allocator);
+        self.stamped.deinit(self.allocator);
         if (self.scratch) |*sc| sc.deinit(self.allocator);
         if (self.listing) |buf| self.allocator.free(buf);
     }
@@ -143,6 +144,7 @@ pub const Scanner = struct {
         const ix = &table.index;
         defer self.progress = null;
         defer self.frames.clearRetainingCapacity();
+        defer self.stamped.clearAndFree(self.allocator);
         const published = self.published;
         self.published = null;
         // One of two shares of the same folder keeps the cache.
@@ -191,10 +193,10 @@ pub const Scanner = struct {
     fn putDir(self: *Scanner, folder: u32, block: Block) !void {
         const f = self.table.index.folders.at(folder);
         if (f.stamp == 0 or f.stamp != self.published_generation or !std.mem.eql(u8, &f.cid, &block.cid)) try self.store.put(block);
+        try self.stamped.append(self.allocator, folder);
         // Only now that the store has it: a stamp stands for a block.
         f.cid = block.cid;
         f.stamp = self.generation;
-        self.stamped += 1;
     }
 
     /// Flushes what has been scanned so far as a consistent tree and calls
@@ -315,14 +317,15 @@ pub const Scanner = struct {
             defer sub.close(self.io);
             const mtime = mtimeSeconds((sub.stat(self.io) catch null));
             const child = try ix.addFolder(folder, dir_name);
-            const before = self.stamped;
+            const before = self.stamped.items.len;
             const size = self.scanDir(sub, dir_name, child, depth + 1, files) catch |err| switch (err) {
                 error.ScanCancelled => return err,
                 else => {
                     self.skipped(folder, dir_name, err);
                     // What this scan stored for it and what is in it is part
                     // of no published tree, and may be collected.
-                    if (self.stamped != before) ix.unstamp(child, self.generation);
+                    for (self.stamped.items[before..]) |id| ix.folders.at(id).stamp = 0;
+                    self.stamped.shrinkRetainingCapacity(before);
                     continue;
                 },
             };
@@ -394,25 +397,19 @@ pub const Scanner = struct {
     fn reuseFile(self: *Scanner, id: u32, size: u64) !bool {
         const ix = &self.table.index;
         const f = ix.files.at(id);
-        // A file that is its own only chunk needs nothing from the store.
-        if (ix.wholeLen(id) == 0) {
-            if (size == 0) {
-                if (!self.keepEmpty(&f.cid)) return false;
-            } else {
-                // Its parent blocks are safe if it is in the published tree
-                // (see published_generation), and none is collected before a
-                // share's first scan is done. Else they hang from nothing:
-                // still there, they are kept from now on; if not, the file is
-                // read again.
-                const safe = if (self.published_generation) |published| f.seen == published else self.table.scans == 1;
-                if (!safe and !try self.refreshParents(&f.cid, size)) return false;
-                // From the scan cache, which doesn't have the leaves.
-                if (f.leaves == 0) {
-                    const leaves = (self.leavesFromStore(&f.cid, size) catch null) orelse return false;
-                    defer self.allocator.free(leaves);
-                    try ix.setLeaves(id, leaves);
-                }
-            }
+        // A file that is its own only chunk needs nothing from the store. What
+        // others have there is safe if they are in the published tree (see
+        // published_generation). Else it hangs from nothing: if it is still
+        // there, it counts as new from now on, also for a collection that is
+        // deleting already; if not, the file is read again.
+        const safe = self.published_generation != null and f.seen == self.published_generation.?;
+        if (size == 0) {
+            if (!safe and !self.keepEmpty(&f.cid)) return false;
+        } else if (ix.wholeLen(id) == 0 and (!safe or f.leaves == 0)) {
+            const leaves = (self.keepParents(&f.cid, size) catch null) orelse return false;
+            defer self.allocator.free(leaves);
+            // From the scan cache, which doesn't have them.
+            if (f.leaves == 0) try ix.setLeaves(id, leaves);
         }
         f.seen = self.generation;
         return true;
@@ -436,8 +433,7 @@ pub const Scanner = struct {
         const cid = &known.cid;
         if (known.whole_len > 0) return try self.record(folder, name, hash, cid, &.{.{ .cid = cid.*, .offset = 0, .len = known.whole_len }});
         if (size == 0) return if (self.keepEmpty(cid)) try self.record(folder, name, hash, cid, &.{}) else null;
-        if (!try self.refreshParents(cid, size)) return null;
-        const leaves = (self.leavesFromStore(cid, size) catch null) orelse return null;
+        const leaves = (self.keepParents(cid, size) catch null) orelse return null;
         defer self.allocator.free(leaves);
         return try self.record(folder, name, hash, cid, leaves);
     }
@@ -446,35 +442,6 @@ pub const Scanner = struct {
         const id = try self.table.index.setFile(folder, name, hash, cid, self.generation, leaves);
         if (self.table.cache) |*c| c.put(&self.table.index, id) catch {};
         return id;
-    }
-
-    /// Whether these links are to more parents, which must be in the store, and
-    /// not to leaves, which are not for shared files. A layer of parents is
-    /// filled from its start (DagBuilder), so its first one has far more under
-    /// it than a leaf can hold.
-    fn areParents(links: codec.LinkIterator) bool {
-        var it = links;
-        const link = it.next() orelse return false;
-        return link.size > storage.dag.builder.chunk_params.max_size;
-    }
-
-    /// Refreshes the parent blocks of the file DAG at `root`, a parent; false
-    /// when one is missing.
-    fn refreshParents(self: *Scanner, root: *const Cid, size: u64) !bool {
-        // First, so that none can go between looking and refreshing.
-        if (!self.store.refresh(root)) return false;
-        const bytes = (try self.store.getLocal(root, self.allocator)) orelse return false;
-        defer self.allocator.free(bytes);
-        const links = switch (codec.decode(bytes) catch return false) {
-            .parent => |links| links,
-            // Also stored here for another reason: it is one chunk after all.
-            .leaf => |data| return data.len == size,
-            else => return false,
-        };
-        if (!areParents(links)) return true;
-        var it = links;
-        while (it.next()) |link| if (!try self.refreshParents(link.cid, link.size)) return false;
-        return true;
     }
 
     fn hashFile(self: *Scanner, file: std.Io.File, stat: std.Io.File.Stat, folder: u32, name: []const u8) !Built {
@@ -504,40 +471,59 @@ pub const Scanner = struct {
         return .{ .cid = &self.table.index.files.at(id).cid, .size = size, .mtime = mtimeSeconds(stat) };
     }
 
-    /// The leaves of the file DAG at `root`, read from its parent blocks in
-    /// the store, or null when one is missing. Owned by the caller.
-    fn leavesFromStore(self: *Scanner, root: *const Cid, size: u64) !?[]filestore.Leaf {
+    /// Refreshes the parent blocks of the file DAG at `root`, and returns its
+    /// leaves (which are the file itself, not stored), or null when a parent
+    /// is missing. Owned by the caller.
+    pub fn keepParents(self: *Scanner, root: *const Cid, size: u64) !?[]filestore.Leaf {
         var leaves: std.ArrayList(filestore.Leaf) = .empty;
         defer leaves.deinit(self.allocator);
         var offset: u64 = 0;
-        if (!try self.appendLeaves(root, &offset, &leaves) or offset != size) return null;
+        _ = (try self.walkParents(root, null, &offset, &leaves)) orelse return null;
+        if (offset != size) return null;
         return try leaves.toOwnedSlice(self.allocator);
     }
 
-    fn appendLeaves(self: *Scanner, parent: *const Cid, offset: *u64, out: *std.ArrayList(filestore.Leaf)) !bool {
-        const bytes = (try self.store.getLocal(parent, self.allocator)) orelse return false;
+    /// Returns how many layers of parents there are from `parent` down, or
+    /// null when one is missing. All leaves are equally deep, and each layer
+    /// is filled from its start (DagBuilder): so on the way down along the
+    /// first links, a link is to a parent if it is bigger than a leaf can be.
+    /// Not elsewhere: the last parent of a layer can have a single leaf under
+    /// it. There `known` says how many layers there are.
+    fn walkParents(self: *Scanner, parent: *const Cid, known: ?u8, offset: *u64, out: *std.ArrayList(filestore.Leaf)) !?u8 {
+        const max_leaf = storage.dag.builder.chunk_params.max_size;
+        // First, so that none can go between looking and refreshing.
+        if (!self.store.refresh(parent)) return null;
+        const bytes = (try self.store.getLocal(parent, self.allocator)) orelse return null;
         defer self.allocator.free(bytes);
-        const links = switch (codec.decode(bytes) catch return false) {
+        var links = switch (codec.decode(bytes) catch return null) {
             .parent => |links| links,
+            // One chunk after all, stored here for another reason.
             .leaf => |data| {
-                try out.append(self.allocator, .{ .cid = parent.*, .offset = offset.*, .len = std.math.cast(u32, data.len) orelse return false });
+                if (known != null or data.len > max_leaf) return null;
+                try out.append(self.allocator, .{ .cid = parent.*, .offset = offset.*, .len = @intCast(data.len) });
                 offset.* += data.len;
-                return true;
+                return 0;
             },
-            else => return false,
+            else => return null,
         };
-        const parents = areParents(links);
-        var it = links;
-        while (it.next()) |link| {
-            if (parents) {
-                if (!try self.appendLeaves(link.cid, offset, out)) return false;
+        var below: ?u8 = if (known) |layers| layers - 1 else null;
+        while (links.next()) |link| {
+            if (below == null and link.size > max_leaf) {
+                below = (try self.walkParents(link.cid, null, offset, out)) orelse return null;
+                if (below == 0) return null;
                 continue;
             }
-            if (link.size > storage.dag.builder.chunk_params.max_size) return false;
+            const layers = below orelse 0;
+            below = layers;
+            if (layers > 0) {
+                _ = (try self.walkParents(link.cid, layers, offset, out)) orelse return null;
+                continue;
+            }
+            if (link.size > max_leaf) return null;
             try out.append(self.allocator, .{ .cid = link.cid.*, .offset = offset.*, .len = @intCast(link.size) });
             offset.* += link.size;
         }
-        return true;
+        return 1 + (below orelse 0);
     }
 
     /// Stored each time: since the last one a collection may have dropped it.

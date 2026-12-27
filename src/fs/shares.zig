@@ -250,8 +250,7 @@ pub const ShareIndex = struct {
         // To the end: a share added meanwhile may need it.
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (self.shares.items.len == 0 or self.files.tables.items.len < self.shares.items.len) return;
-        for (self.files.tables.items) |table| if (table.cache == null and self.files.overlap(table) != .same_cache) return;
+        if (self.shares.items.len == 0 or !self.files.allHaveCache(self.shares.items.len)) return;
         self.store.root_dir.deleteFile(self.io, scan_cache.old_name) catch |err| if (err != error.FileNotFound) return;
         self.old_cache_gone = true;
     }
@@ -1438,4 +1437,165 @@ test "shares: what a collection took while a folder was not shared is stored aga
         try testing.expect(store.has(&file.cid));
         try testing.expectEqualSlices(u8, want, out[0..try tree.readAt(allocator, loader, file.cid, 0, out)]);
     }
+}
+
+test "shares: files of a first or later scan that failed read back after a collection" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const tree = @import("tree.zig");
+    // Several chunks: more than one can hold, and not.
+    const data = try allocator.alloc(u8, 3 << 20);
+    defer allocator.free(data);
+    var prng = std.Random.DefaultPrng.init(42);
+    prng.random().bytes(data);
+    for ([_]usize{ data.len, 600 << 10 }) |len| for ([_]bool{ true, false }) |first| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "docs");
+        try tmp.dir.createDirPath(io, "blocks");
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+        const blocks = try std.fs.path.join(allocator, &.{ base, "blocks" });
+        defer allocator.free(blocks);
+        const docs = try std.fs.path.join(allocator, &.{ base, "docs" });
+        defer allocator.free(docs);
+        var store = try storage.engine.StorageEngine.init(allocator, blocks);
+        defer store.deinit();
+        const index = try ShareIndex.create(allocator, io, &store);
+        defer index.destroy();
+        try index.register("docs", docs);
+        if (!first) index.rescanAll();
+        try tmp.dir.writeFile(io, .{ .sub_path = "docs/big.bin", .data = data[0..len] });
+        for (0..200) |i| {
+            var name: [20]u8 = undefined;
+            try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "docs/{d}", .{i}), .data = "x" });
+        }
+        // Room for the file's parent, not for the folder: the scan fails.
+        store.used_bytes = 0;
+        store.quota = 4000;
+        index.rescanAll();
+        store.quota = null;
+        try testing.expect(index.shares.items[0].scan_error != null);
+        var dir = try tmp.dir.openDir(io, "blocks", .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |e| if (e.name.len == 64) try dir.deleteFile(io, e.name);
+
+        index.rescanAll();
+        const loader = tree.Loader.local(&store);
+        const file = try tree.resolve(allocator, loader, index.shares.items[0].root.?, "big.bin");
+        const out = try allocator.alloc(u8, len);
+        defer allocator.free(out);
+        try testing.expectEqual(len, try tree.readAt(allocator, loader, file.cid, 0, out));
+        try testing.expectEqualSlices(u8, data[0..len], out);
+    };
+}
+
+test "shares: a file so big that its last parents have one link each reads after a restart" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var store = try storage.engine.StorageEngine.init(allocator, base);
+    defer store.deinit();
+    // Its parents, as DagBuilder makes them for 174 * 174 + 1 chunks.
+    const fan = 174;
+    const leaf_size = 100 << 10;
+    var layer: std.ArrayList(storage.dag.DagLink) = .empty;
+    defer layer.deinit(allocator);
+    var cids: std.heap.ArenaAllocator = .init(allocator);
+    defer cids.deinit();
+    for (0..fan * fan + 1) |i| {
+        const cid = try cids.allocator().create(codec.Cid);
+        cid.* = @splat(9);
+        std.mem.writeInt(u64, cid[0..8], i, .little);
+        try layer.append(allocator, .{ .name = "", .cid = cid, .size = leaf_size });
+    }
+    while (layer.items.len > 1) {
+        var above: std.ArrayList(storage.dag.DagLink) = .empty;
+        var i: usize = 0;
+        while (i < layer.items.len) : (i += fan) {
+            const links = layer.items[i..@min(i + fan, layer.items.len)];
+            var size: u64 = 0;
+            for (links) |l| size += l.size;
+            const bytes = try codec.encodeParent(allocator, links);
+            defer allocator.free(bytes);
+            const block = storage.block.Block.new(bytes);
+            try store.put(block);
+            const cid = try cids.allocator().create(codec.Cid);
+            cid.* = block.cid;
+            try above.append(allocator, .{ .name = "", .cid = cid, .size = size });
+        }
+        layer.deinit(allocator);
+        layer = above;
+    }
+    var scanner = scan.Scanner.init(allocator, io, &store);
+    defer scanner.deinit();
+    const leaves = (try scanner.keepParents(layer.items[0].cid[0..32], (fan * fan + 1) * leaf_size)).?;
+    defer allocator.free(leaves);
+    try testing.expectEqual(@as(usize, fan * fan + 1), leaves.len);
+    for (leaves, 0..) |l, i| {
+        try testing.expectEqual(@as(u64, i), std.mem.readInt(u64, l.cid[0..8], .little));
+        try testing.expectEqual(@as(u64, i) * leaf_size, l.offset);
+    }
+}
+
+test "shares: a collection that is deleting already spares what a folder shared again uses" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "docs");
+    try tmp.dir.createDirPath(io, "blocks");
+    var big: [3 << 20]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(5);
+    prng.random().bytes(&big);
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/big.bin", .data = &big });
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/empty", .data = "" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const blocks = try std.fs.path.join(allocator, &.{ base, "blocks" });
+    defer allocator.free(blocks);
+    const docs = try std.fs.path.join(allocator, &.{ base, "docs" });
+    defer allocator.free(docs);
+    var store = try storage.engine.StorageEngine.init(allocator, blocks);
+    defer store.deinit();
+    const index = try ShareIndex.create(allocator, io, &store);
+    defer index.destroy();
+    try index.add("docs", docs);
+    try testing.expect(index.remove("docs"));
+    const Old = struct {
+        fn make(s: *storage.engine.StorageEngine) !usize {
+            var n: usize = 0;
+            var it = s.root_dir.iterate();
+            while (try it.next(testing.io)) |e| if (e.name.len == 64) {
+                try s.root_dir.setTimestamps(testing.io, e.name, .{ .modify_timestamp = .{ .new = .fromNanoseconds(std.time.ns_per_s) } });
+                n += 1;
+            };
+            return n;
+        }
+    };
+    try testing.expect(try Old.make(&store) > 0);
+    // It decided what to delete, by age, before the folder came back.
+    const cutoff_s = sync.timestamp() - 1000;
+    try index.add("docs", docs);
+    try testing.expectEqual(@as(u64, 2), index.scanner.files_hashed);
+    var it = store.root_dir.iterate();
+    while (try it.next(io)) |e| if (e.name.len == 64) {
+        const stat = try store.root_dir.statFile(io, e.name, .{});
+        try testing.expect(@divFloor(stat.mtime.nanoseconds, std.time.ns_per_s) > cutoff_s);
+    };
+    // And a rescan that changes nothing leaves them alone.
+    _ = try Old.make(&store);
+    index.rescanAll();
+    it = store.root_dir.iterate();
+    while (try it.next(io)) |e| if (e.name.len == 64) {
+        const stat = try store.root_dir.statFile(io, e.name, .{});
+        try testing.expectEqual(@as(i96, std.time.ns_per_s), stat.mtime.nanoseconds);
+    };
 }

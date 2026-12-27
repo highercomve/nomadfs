@@ -600,7 +600,7 @@ pub const FileIndex = struct {
     }
 
     /// Ends a scan: what it did not see goes, and what is in a folder it left
-    /// out (unstamp). `dropped.drop(ix, id)` is told of each file.
+    /// out (stamp 0). `dropped.drop(ix, id)` is told of each file.
     pub fn forgetUnseen(ix: *FileIndex, generation: u32, dropped: anytype) void {
         for (0..ix.files.len) |i| {
             const id: u32 = @intCast(i);
@@ -620,17 +620,6 @@ pub const FileIndex = struct {
         }
         // Out of memory: it stays as it is until the next time.
         if (ix.sparse()) ix.rebuild() catch {};
-    }
-
-    /// Takes back the stamps this scan gave below `top`, a folder it leaves
-    /// out after all: they hang from no published tree.
-    pub fn unstamp(ix: *FileIndex, top: u32, generation: u32) void {
-        for (0..ix.folders.len) |i| {
-            var up: u32 = @intCast(i);
-            if (!ix.folders.isLive(up) or ix.folders.at(up).stamp != generation) continue;
-            while (up != none and up != top) up = ix.folders.at(up).parent;
-            if (up == top) ix.folders.at(@intCast(i)).stamp = 0;
-        }
     }
 
     /// Whether less than half of what the records take is in use.
@@ -800,7 +789,9 @@ fn run(seed: u64, a: std.mem.Allocator, failing: ?*std.testing.FailingAllocator)
         }
         try check(&ix, &model, ga);
         if (r.uintLessThan(u32, 3) == 0) { // the scan ends: the unseen go
-            if (r.boolean()) if (ix.findFolder(ix.findFolder(0, "top") orelse 0, "d1")) |d| ix.unstamp(d, gen);
+            if (r.boolean()) if (ix.findFolder(ix.findFolder(0, "top") orelse 0, "d1")) |d| {
+                ix.folders.at(d).stamp = 0;
+            };
             const folders = ix.folders.live;
             var d: Drop = .{};
             var i: usize = 0;

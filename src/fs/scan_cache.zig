@@ -196,9 +196,9 @@ pub const ScanCache = struct {
         var out: ScanCache = .{ .allocator = self.allocator, .io = self.io, .dir = self.dir, .name = self.name, .end = 0, .records = 0 };
         defer out.pending.deinit(self.allocator);
         {
-            const file = try self.dir.createFile(self.io, &tmp_name, .{ .truncate = true });
-            defer file.close(self.io);
-            out.file = file;
+            out.file = try self.dir.createFile(self.io, &tmp_name, .{ .truncate = true });
+            // flush may have closed it.
+            defer if (out.file) |file| file.close(self.io);
             try out.pending.appendSlice(self.allocator, header);
             for (0..ix.files.len) |i| {
                 const id: u32 = @intCast(i);
@@ -208,10 +208,12 @@ pub const ScanCache = struct {
             try out.flush();
         }
         // Windows does not replace a file that is open.
+        const had = self.file != null;
         if (self.file) |file| file.close(self.io);
         self.file = null;
         self.dir.rename(&tmp_name, self.dir, &self.name, self.io) catch |err| {
-            self.file = self.dir.openFile(self.io, &self.name, .{ .mode = .read_write }) catch null;
+            // If flush gave it up, it stays that way.
+            if (had) self.file = self.dir.openFile(self.io, &self.name, .{ .mode = .read_write }) catch null;
             return err;
         };
         self.file = try self.dir.openFile(self.io, &self.name, .{ .mode = .read_write });

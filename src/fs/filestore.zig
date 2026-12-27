@@ -154,6 +154,20 @@ pub const Filestore = struct {
         return found;
     }
 
+    /// Whether all of `count` shares have their scan cache open, or another
+    /// share of the same folder has.
+    pub fn allHaveCache(self: *Filestore, count: usize) bool {
+        self.guard.mutex.lock();
+        defer self.guard.mutex.unlock();
+        if (self.tables.items.len < count) return false;
+        for (self.tables.items) |table| {
+            for (self.tables.items) |other| {
+                if (other.cache != null and std.mem.eql(u8, other.root, table.root)) break;
+            } else return false;
+        }
+        return true;
+    }
+
     pub const Known = struct { cid: Cid, whole_len: u32 };
 
     /// What another share has of the file at `path` (its CID, and FileIndex.
@@ -198,6 +212,13 @@ pub const Filestore = struct {
 
     /// The next place that has `cid`; false when there is none left.
     fn locate(self: *Filestore, cid: *const Cid, cursor: *Cursor, attempted: ?*const Attempt.Set, out: *Located) bool {
+        while (true) return self.locateSome(cid, cursor, attempted, out) orelse continue;
+    }
+
+    /// Null: none among so many looked at, there may be more. The lock is
+    /// given up in between.
+    fn locateSome(self: *Filestore, cid: *const Cid, cursor: *Cursor, attempted: ?*const Attempt.Set, out: *Located) ?bool {
+        var left: u32 = 256;
         self.guard.mutex.lock();
         defer self.guard.mutex.unlock();
         if (cursor.revision != null and cursor.revision.? != self.guard.revision) {
@@ -211,6 +232,8 @@ pub const Filestore = struct {
             while (true) {
                 const place = cursor.place orelse index.firstPlace(cid);
                 if (place == file_index.none) break;
+                if (left == 0) return null;
+                left -= 1;
                 cursor.place = index.nextPlace(place);
                 const at = index.locate(place, &out.path_buf) orelse continue; // too long to open
                 if (attempted) |tried| if (tried.contains(at)) continue;
