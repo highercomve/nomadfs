@@ -510,13 +510,18 @@ pub const Store = struct {
     /// transport key) of a current member: the ID it dials from now. No
     /// allocation (readers ask once per file, the keeper once per entry).
     pub fn isMemberNode(self: *Store, node: NodeID) bool {
+        return self.memberByNode(node) != null;
+    }
+
+    /// The current member whose transport node ID is `node` (see isMemberNode).
+    pub fn memberByNode(self: *Store, node: NodeID) ?Entry {
         self.mutex.lock();
         defer self.mutex.unlock();
         for (self.entries.items) |e| {
             if (std.mem.eql(u8, &e.transport_key, &no_transport_key)) continue;
-            if (NodeID.fromPublicKey(e.transport_key).eql(node)) return true;
+            if (NodeID.fromPublicKey(e.transport_key).eql(node)) return e;
         }
-        return false;
+        return null;
     }
 
     fn isTrustedLocked(self: *Store, device_id: DeviceID) bool {

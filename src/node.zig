@@ -19,6 +19,7 @@ comptime {
     std.debug.assert(fs.manifest.max_bytes <= net.discovery.rpc.max_swarm_len);
 }
 const cluster = @import("cluster/mod.zig");
+const Reconnect = @import("reconnect.zig").Reconnect;
 const offsite_worker = @import("cluster/offsite_worker.zig");
 const backup_service = @import("backup/service.zig");
 const sync = @import("sync.zig");
@@ -95,27 +96,16 @@ pub const Node = struct {
     /// Fetches ahead of reads of other devices' files (the mount, the app's
     /// previews, the swarm folder); null without block storage.
     read_ahead: ?*fs.ReadAhead,
-    bootstrap_thread: ?std.Thread = null,
-    discovery_status_mutex: sync.Mutex = .{},
-    discovery_status: DiscoveryStatus = .{},
+    /// Finds the swarm's devices and keeps in touch with them: bootstrap
+    /// peers, the devices met before, the periodic lookup (reconnect.zig).
+    reconnect: *Reconnect,
     /// Sorts blocks stored before the read cache existed, once (sortLegacyCache).
     cache_thread: ?std.Thread = null,
     cache_running: std.atomic.Value(bool) = .init(false),
     gc_missing_share_roots: std.atomic.Value(bool) = .init(false),
     gc_waiting_for_sync: std.atomic.Value(bool) = .init(false),
-    bootstrap_running: *std.atomic.Value(bool),
-    /// Devices met before, with all their addresses; re-dialed to rejoin
-    /// the swarm from any network (Tailscale away from home). Used only by
-    /// the bootstrap thread.
-    known_peers: *net.discovery.known_peers.KnownPeers,
     /// Answers GET_NODE_INFO.
     info_provider: *InfoProvider,
-    /// When to try an unreachable known device again (ms), and how many
-    /// tries failed in a row. Bootstrap thread only.
-    redial: std.AutoHashMapUnmanaged(net.id.NodeID, Redial) = .empty,
-    /// When this device lost its last anchor (monotonic ms), or null while
-    /// one answers. Only the maintenance loop touches it.
-    cut_off_since_ms: ?i64 = null,
 
     pub fn init(allocator: std.mem.Allocator, cfg: config.Config) !Node {
         net.compat.initNetwork();
@@ -314,10 +304,8 @@ pub const Node = struct {
         errdefer allocator.destroy(trust_store);
         trust_store.* = try device.trust.Store.load(allocator, device_paths.trust, device_identity.seed());
         errdefer trust_store.deinit();
-        const known_peers = try allocator.create(net.discovery.known_peers.KnownPeers);
-        errdefer allocator.destroy(known_peers);
-        known_peers.* = try net.discovery.known_peers.KnownPeers.load(allocator, std.Io.Threaded.global_single_threaded.io(), device_paths.peers);
-        errdefer known_peers.deinit();
+        const reconnect = try Reconnect.create(allocator, connection_manager, discovery_node, block_manager, trust_store, device_paths.peers);
+        errdefer reconnect.destroy();
 
         // Revocations are signed with the device identity and recorded in
         // the same trust store the handshake policy reads.
@@ -409,10 +397,6 @@ pub const Node = struct {
             .require_trusted = cfg.security.require_trusted_devices,
         });
 
-        const bootstrap_running = try allocator.create(std.atomic.Value(bool));
-        errdefer allocator.destroy(bootstrap_running);
-        bootstrap_running.* = std.atomic.Value(bool).init(true);
-
         // Start only after all fallible allocations: error cleanup cannot
         // leave manager threads accessing resources already destroyed.
         try connection_manager.start();
@@ -454,7 +438,7 @@ pub const Node = struct {
             .device_paths = device_paths,
             .device_identity = device_identity,
             .trust_store = trust_store,
-            .known_peers = known_peers,
+            .reconnect = reconnect,
             .info_provider = info_provider,
             .shares = shares,
             .swarm = swarm,
@@ -467,8 +451,6 @@ pub const Node = struct {
             .membership = membership,
             .membership_nickname = membership_nickname,
             .keeper = keeper,
-            .bootstrap_running = bootstrap_running,
-            .bootstrap_thread = null,
             .lock = lock,
             .backup_import = backup_import,
         };
@@ -491,11 +473,7 @@ pub const Node = struct {
         if (self.config_path) |path| self.allocator.free(path);
         self.config_path = null;
         self.stopCacheThread();
-        self.bootstrap_running.store(false, .release);
-        if (self.bootstrap_thread) |t| {
-            t.join();
-        }
-        self.allocator.destroy(self.bootstrap_running);
+        self.reconnect.stop();
 
         // Stop network traffic, then wait for request handlers still running
         // on detached threads. Everything freed below is reachable from them,
@@ -532,9 +510,7 @@ pub const Node = struct {
         if (self.shares) |index| index.destroy();
         if (self.keeper) |k| self.allocator.destroy(k);
 
-        self.known_peers.deinit();
-        self.allocator.destroy(self.known_peers);
-        self.redial.deinit(self.allocator);
+        self.reconnect.destroy();
         self.membership.close();
         self.allocator.destroy(self.membership);
         self.allocator.free(self.membership_nickname);
@@ -627,7 +603,7 @@ pub const Node = struct {
             sync.sleep(100 * std.time.ns_per_ms);
         }
         // Signal bootstrap thread to stop if main loop stops
-        self.bootstrap_running.store(false, .release);
+        self.reconnect.cancel();
     }
 
     // ---- Reading files ----
@@ -1524,365 +1500,30 @@ pub const Node = struct {
         self.offsite_mutex.unlock();
         self.stopCacheThread();
         if (self.keeper) |k| k.stop();
-        self.bootstrap_running.store(false, .release);
+        self.reconnect.cancel();
         self.connection_manager.stop();
     }
 
+    /// Looks for the swarm's devices and stays in touch with them, starting
+    /// from `peer_urls`; called again, starts over. Both slices must outlive
+    /// the node or the next call.
     pub fn bootstrap(self: *Node, peer_urls: [][]const u8, swarm_key: []const u8) !void {
-        if (self.bootstrap_thread) |t| {
-            // Signal stop
-            self.bootstrap_running.store(false, .release);
-            t.join();
-            self.bootstrap_thread = null;
-        }
-        // Set for the new thread. stopListener() and run() clear it, so this
-        // also covers a node that stopped before its first bootstrap.
-        self.bootstrap_running.store(true, .release);
-
-        self.bootstrap_thread = try std.Thread.spawn(.{}, runBootstrap, .{ self, peer_urls, swarm_key });
+        return self.reconnect.start(peer_urls, swarm_key);
     }
 
-    fn runBootstrap(self: *Node, peer_urls: [][]const u8, swarm_key: []const u8) void {
-        defer self.setDiscoveryPhase(.waiting);
-        self.setDiscoveryPhase(.bootstrapping);
-        for (peer_urls) |peer_url| {
-            if (!self.bootstrap_running.load(.acquire)) return;
-            self.connectBootstrapPeer(peer_url, swarm_key);
-        }
-        self.setDiscoveryPhase(.reconnecting);
-        self.dialKnownPeers(swarm_key);
+    pub const DiscoveryPhase = Reconnect.Phase;
+    pub const DiscoveryStatus = Reconnect.Status;
+    pub const KnownDevice = Reconnect.KnownDevice;
 
-        std.debug.print("Bootstrap connections complete. Starting periodic peer discovery and maintenance...\n", .{});
-
-        // 1. Initial Self-Lookup (Once)
-        if (self.bootstrap_running.load(.acquire)) {
-            std.debug.print("Starting initial self-lookup...\n", .{});
-            self.discoverPeers();
-            std.debug.print("Initial self-lookup complete. Routing table dump:\n", .{});
-            {
-                // Request handlers change the table under this mutex.
-                self.discovery_node.mutex.lock();
-                defer self.discovery_node.mutex.unlock();
-                self.discovery_node.routing_table.dump();
-            }
-            self.setDiscoveryPhase(.maintaining);
-            self.rememberPeers();
-        }
-        self.setDiscoveryPhase(.waiting);
-
-        // 2. Keep finding devices. A personal swarm is a handful of devices
-        // that come and go (a phone joins after this one started, a laptop
-        // wakes up), and the one-time lookup above only saw who was there
-        // then: look again every 30 s, which costs a few small requests.
-        // Then the standard refresh of buckets nobody touched for an hour.
-        var round: u32 = 0;
-        var next_round_ns: u64 = round_ns;
-        while (self.sleepUntilNextRound(next_round_ns)) : (round +%= 1) {
-            // Cut off from every anchor (the relay, the bootstrap peers):
-            // look again every few seconds, not every 30.
-            defer next_round_ns = self.nextRoundNs();
-            self.maintenanceRound(round, swarm_key);
-            self.setDiscoveryPhase(.waiting);
-        }
-    }
-
-    /// One pass of the bootstrap loop: reconnect, look up, remember, and on
-    /// every other round the slower table and membership upkeep.
-    fn maintenanceRound(self: *Node, round: u32, swarm_key: []const u8) void {
-        const discovery_node = self.discovery_node;
-        // What PINGs say about this device: the network may have
-        // changed under us (Wi-Fi to mobile data and back).
-        discovery_node.setRole(net.discovery.rpc.Roles.metered, !net.local_addrs.onUnmeteredNetwork());
-        // Devices the command line added while this node runs (--invite,
-        // --trust, --revoke): merged in, and vouched for to the swarm by
-        // the membership push like any other member.
-        if (self.trust_store.syncFromDisk() catch false) std.debug.print("trust: picked up changes to {s}\n", .{self.trust_store.path});
-        // Back in touch with devices we lost (we changed networks, they
-        // woke up), then ask around for new ones, then remember them all.
-        self.setDiscoveryPhase(.reconnecting);
-        self.dialKnownPeers(swarm_key);
-        self.discoverPeers();
-        self.setDiscoveryPhase(.maintaining);
-        self.rememberPeers();
-        if (round % 2 != 1) return;
-        discovery_node.refreshBuckets() catch |err| {
-            std.debug.print("Bucket refresh error: {any}\n", .{err});
-        };
-        // Revocation anti-entropy: the push-on-connect path misses peers
-        // that never dial us until they do.
-        _ = discovery_node.sweepRevocations(4) catch |err| {
-            std.debug.print("Revocation sweep error: {any}\n", .{err});
-        };
-        _ = discovery_node.sweepAdmissions(4) catch |err| {
-            std.debug.print("Membership sweep error: {any}\n", .{err});
-        };
-    }
-
-    /// What the bootstrap thread is doing: dialing the configured anchors,
-    /// redialing known devices, the peer lookup, the upkeep after it
-    /// (remembering peers, bucket refresh, membership sweeps), or sleeping.
-    pub const DiscoveryPhase = enum { waiting, bootstrapping, reconnecting, looking_up, maintaining };
-    pub const DiscoveryStatus = struct {
-        phase: DiscoveryPhase = .waiting,
-        completed_rounds: u32 = 0,
-        last_finished_at: u64 = 0,
-        last_failed: bool = false,
-    };
-
+    /// What the search for devices is doing.
     pub fn discoveryStatus(self: *Node) DiscoveryStatus {
-        self.discovery_status_mutex.lock();
-        defer self.discovery_status_mutex.unlock();
-        return self.discovery_status;
+        return self.reconnect.status();
     }
 
-    fn setDiscoveryPhase(self: *Node, phase: DiscoveryPhase) void {
-        self.discovery_status_mutex.lock();
-        defer self.discovery_status_mutex.unlock();
-        self.discovery_status.phase = phase;
-    }
-
-    fn discoverPeers(self: *Node) void {
-        self.setDiscoveryPhase(.looking_up);
-        var failed = false;
-        self.discovery_node.lookup(self.connection_manager.node_id) catch |err| {
-            std.debug.print("Peer lookup error: {any}\n", .{err});
-            failed = true;
-        };
-        // The phase stays: the caller moves on to the next step.
-        self.discovery_status_mutex.lock();
-        defer self.discovery_status_mutex.unlock();
-        self.discovery_status.completed_rounds +%= 1;
-        self.discovery_status.last_finished_at = nowSeconds();
-        self.discovery_status.last_failed = failed;
-    }
-
-    const Redial = struct { at_ms: i64, failures: u8 };
-    /// The maintenance round, and the faster one while no anchor answers.
-    const round_ns: u64 = 30 * std.time.ns_per_s;
-    const cut_off_round_ns: u64 = 5 * std.time.ns_per_s;
-    /// An anchor that doesn't answer is tried again at least this often.
-    const anchor_redial_max_ms: i64 = 10 * std.time.ms_per_s;
-
-    /// How long until the next maintenance round. Cut off from every
-    /// anchor: fast at first (a network switch, a relay restarting), then
-    /// slower, so a relay that is gone for good doesn't keep a phone awake;
-    /// with no network at all, nothing is gained by trying sooner.
-    fn nextRoundNs(self: *Node) u64 {
-        if (!self.cutOffFromAnchors()) {
-            self.cut_off_since_ms = null;
-            return round_ns;
-        }
-        var addrs: [4]net.compat.Address = undefined;
-        if (net.local_addrs.list(&addrs, 0) == 0) return round_ns;
-        const now = sync.monotonicMillis();
-        const since = self.cut_off_since_ms orelse blk: {
-            self.cut_off_since_ms = now;
-            break :blk now;
-        };
-        const cut_off_ms = now - since;
-        if (cut_off_ms < 2 * std.time.ms_per_min) return cut_off_round_ns;
-        if (cut_off_ms < 5 * std.time.ms_per_min) return 15 * std.time.ns_per_s;
-        return round_ns;
-    }
-
-    /// Has anchors and no connection to any of them.
-    fn cutOffFromAnchors(self: *Node) bool {
-        var anchors: [net.discovery.Node.max_anchors]net.id.NodeID = undefined;
-        const n = self.discovery_node.copyAnchors(&anchors);
-        if (n == 0) return false;
-        for (anchors[0..n]) |a| {
-            const conn = self.connection_manager.existingConnection(a) orelse continue;
-            conn.deinit();
-            return false;
-        }
-        return true;
-    }
-
-    /// Connects to every remembered device (all its addresses, LAN first,
-    /// then Tailscale, then public) and pings it, which refreshes both
-    /// sides' routing tables and addresses. A connected device costs one
-    /// ping; one that doesn't answer is tried again later and later (30 s
-    /// up to 5 min).
-    fn dialKnownPeers(self: *Node, swarm_key: []const u8) void {
-        const now = sync.monotonicMillis();
-        const entries = self.allocator.dupe(net.discovery.known_peers.Entry, self.known_peers.entries.items) catch return;
-        defer self.allocator.free(entries);
-        self.pruneRedial(entries);
-        for (entries) |e| {
-            if (!self.bootstrap_running.load(.acquire)) return;
-            if (e.id.eql(self.connection_manager.node_id)) continue;
-            if (self.redial.get(e.id)) |r| if (r.at_ms > now) continue;
-            // Reached only through a relay: try a direct connection again,
-            // or relays can't reach that device from outside (they don't
-            // chain). Failing keeps the relayed one and costs no backoff.
-            if (self.connection_manager.onlyRelayed(e.id)) {
-                if (self.connection_manager.connectDirect(e.slice(), swarm_key, e.id)) |direct| {
-                    std.debug.print("bootstrap: {x} reached directly (was relayed)\n", .{e.id.bytes[0..4]});
-                    direct.deinit();
-                } else |_| if (self.connection_manager.existingConnection(e.id)) |relayed| {
-                    // Still only through the relay: ping it like any other,
-                    // or it goes idle and is closed after five minutes.
-                    defer relayed.deinit();
-                    self.discovery_node.ping(relayed) catch {};
-                }
-                continue;
-            }
-            // An anchor (the relay this device goes through) is tried at
-            // once, whatever the connection manager's backoff says.
-            const anchor = self.discovery_node.isAnchor(e.id);
-            if (anchor) self.connection_manager.clearBackoff(e.id);
-            const conn = self.connection_manager.connectToPeerMulti(e.slice(), swarm_key, e.id) catch {
-                const failures = if (self.redial.get(e.id)) |r| r.failures +| 1 else 1;
-                const backoff_ms = @min(@as(i64, 30_000) << @intCast(@min(failures - 1, 4)), 5 * 60_000);
-                const wait_ms = if (anchor) @min(backoff_ms, anchor_redial_max_ms) else backoff_ms;
-                self.redial.put(self.allocator, e.id, .{ .at_ms = now + wait_ms, .failures = failures }) catch {};
-                continue;
-            };
-            defer conn.deinit();
-            const was_lost = self.redial.remove(e.id);
-            self.discovery_node.ping(conn) catch {};
-            if (anchor and was_lost) {
-                // Back in touch with a relay after losing it: every device
-                // that failed meanwhile failed because this one was cut
-                // off. Try them all again now.
-                std.debug.print("bootstrap: anchor {x} back; retrying every device\n", .{e.id.bytes[0..4]});
-                self.redial.clearRetainingCapacity();
-                self.connection_manager.clearAllBackoff();
-                self.discovery_node.forgetRelayMisses();
-                if (self.block_manager.fetcher) |*f| f.clearAllBackoff();
-            }
-        }
-    }
-
-    /// Keeps redial state only for devices still in `entries`, so the map
-    /// cannot outgrow the list it is keyed from. On allocation failure the
-    /// old map stays as it is.
-    fn pruneRedial(self: *Node, entries: []const net.discovery.known_peers.Entry) void {
-        var kept: std.AutoHashMapUnmanaged(net.id.NodeID, Redial) = .empty;
-        for (entries) |e| {
-            const r = self.redial.get(e.id) orelse continue;
-            kept.put(self.allocator, e.id, r) catch {
-                kept.deinit(self.allocator);
-                return;
-            };
-        }
-        self.redial.deinit(self.allocator);
-        self.redial = kept;
-    }
-
-    /// Adds what the routing table knows to the remembered devices.
-    fn rememberPeers(self: *Node) void {
-        const peers = blk: {
-            self.discovery_node.mutex.lock();
-            defer self.discovery_node.mutex.unlock();
-            break :blk self.discovery_node.routing_table.getAllPeers() catch return;
-        };
-        defer self.discovery_node.routing_table.allocator.free(peers);
-        var changed = self.known_peers.merge(peers) catch return;
-        // Revoked devices: not dialed again, through a relay or otherwise.
-        var revoked: [net.discovery.Node.max_revoked_queue]net.id.NodeID = undefined;
-        for (revoked[0..self.discovery_node.takeRevoked(&revoked)]) |id| {
-            if (self.known_peers.forget(id)) changed = true;
-            _ = self.redial.remove(id);
-        }
-        // Devices reached only through a relay are never in the routing
-        // table: remembered without addresses, dialed through a relay.
-        if (self.connection_manager.liveConnections(self.allocator)) |conns| {
-            defer {
-                for (conns) |c| c.deinit();
-                self.allocator.free(conns);
-            }
-            const now = sync.timestamp();
-            for (conns) |c| {
-                if (!c.getPeerAddress().isUnspecified()) continue;
-                if (self.known_peers.rememberReached(c.getRemoteNodeID(), now) catch false) changed = true;
-            }
-        } else |_| {}
-        if (changed) self.known_peers.save() catch |err| std.debug.print("Saving known devices failed: {any}\n", .{err});
-    }
-
-    /// Sleeps until the next maintenance round: `total_ns`, or sooner when a
-    /// connection closed (a network switch, a frozen app's sockets, a relay
-    /// gone), so devices come back in seconds. At least 3 s between rounds.
-    /// Returns whether bootstrapping is still running.
-    fn sleepUntilNextRound(self: *Node, total_ns: u64) bool {
-        const min_ns = 3 * std.time.ns_per_s;
-        const sleep_chunk = 100 * std.time.ns_per_ms;
-        const lost = self.connection_manager.lost.load(.monotonic);
-        var elapsed: u64 = 0;
-        while (elapsed < total_ns) : (elapsed += sleep_chunk) {
-            if (!self.bootstrap_running.load(.acquire)) return false;
-            if (elapsed >= min_ns and self.connection_manager.lost.load(.monotonic) != lost) break;
-            sync.sleep(sleep_chunk);
-        }
-        return self.bootstrap_running.load(.acquire);
-    }
-
-    /// Sleeps up to `total_ns`, waking early when bootstrapping is cancelled.
-    /// Returns whether bootstrapping is still running.
-    fn sleepWhileBootstrapping(self: *Node, total_ns: u64) bool {
-        const sleep_chunk = 100 * std.time.ns_per_ms;
-        var elapsed: u64 = 0;
-        while (elapsed < total_ns) : (elapsed += sleep_chunk) {
-            if (!self.bootstrap_running.load(.acquire)) return false;
-            sync.sleep(sleep_chunk);
-        }
-        return self.bootstrap_running.load(.acquire);
-    }
-
-    fn connectBootstrapPeer(self: *Node, peer_url: []const u8, swarm_key: []const u8) void {
-        const address = parseBootstrapUrl(peer_url) orelse return;
-        std.debug.print("Bootstrapping: Connecting to {s}...\n", .{peer_url});
-
-        const max_attempts = 5;
-        var attempts: usize = 0;
-        while (attempts < max_attempts) : (attempts += 1) {
-            if (!self.bootstrap_running.load(.acquire)) return;
-
-            const conn = self.connection_manager.connectToPeer(address, swarm_key, null) catch |err| {
-                if (attempts == max_attempts - 1) {
-                    std.debug.print("Failed to connect to bootstrap peer {s} after {d} attempts: {any}\n", .{ peer_url, max_attempts, err });
-                    return;
-                }
-                std.debug.print("Retry {d}/{d} for {s}: {any}\n", .{ attempts + 1, max_attempts, peer_url, err });
-                if (!self.sleepWhileBootstrapping(1 * std.time.ns_per_s)) return;
-                continue;
-            };
-            defer conn.deinit();
-
-            std.debug.print("Successfully connected to bootstrap peer: {s}\n", .{peer_url});
-            self.discovery_node.noteAnchor(conn.getRemoteNodeID());
-            self.discovery_node.ping(conn) catch {};
-
-            // Request AutoNAT dial-back
-            self.discovery_node.checkReachability(conn) catch |err| {
-                std.debug.print("AutoNAT request failed: {any}\n", .{err});
-            };
-            return;
-        }
-    }
-
-    /// Parses "tcp://host:port" or "host:port"; logs and returns null if invalid.
-    fn parseBootstrapUrl(peer_url: []const u8) ?net.compat.Address {
-        var addr_part = peer_url;
-        if (std.mem.startsWith(u8, addr_part, "tcp://")) {
-            addr_part = addr_part[6..];
-        }
-
-        const colon_idx = std.mem.lastIndexOfScalar(u8, addr_part, ':') orelse {
-            std.debug.print("Invalid bootstrap peer URL: {s}\n", .{peer_url});
-            return null;
-        };
-        const host = addr_part[0..colon_idx];
-        const port = std.fmt.parseInt(u16, addr_part[colon_idx + 1 ..], 10) catch {
-            std.debug.print("Invalid port in bootstrap peer URL: {s}\n", .{peer_url});
-            return null;
-        };
-
-        return net.compat.Address.parseIp(host, port) catch {
-            std.debug.print("Failed to parse IP for bootstrap peer: {s}\n", .{peer_url});
-            return null;
-        };
+    /// The paired devices met before, and whether each can be reached now
+    /// (Reconnect.knownDevices). Caller frees the slice.
+    pub fn knownDevices(self: *Node, allocator: std.mem.Allocator) ![]KnownDevice {
+        return self.reconnect.knownDevices(allocator);
     }
 };
 
@@ -1988,27 +1629,6 @@ pub const InfoProvider = struct {
     }
 };
 
-test "Node.pruneRedial keeps state only for remembered devices" {
-    const gpa = std.testing.allocator;
-    var node: Node = undefined;
-    node.allocator = gpa;
-    node.redial = .empty;
-    defer node.redial.deinit(gpa);
-
-    const kept_id = net.id.NodeID{ .bytes = [_]u8{1} ** 32 };
-    const gone_id = net.id.NodeID{ .bytes = [_]u8{2} ** 32 };
-    try node.redial.put(gpa, kept_id, .{ .at_ms = 5, .failures = 2 });
-    try node.redial.put(gpa, gone_id, .{ .at_ms = 9, .failures = 1 });
-
-    const entries = [_]net.discovery.known_peers.Entry{.{ .id = kept_id, .last_seen = 0 }};
-    node.pruneRedial(&entries);
-
-    try std.testing.expectEqual(@as(usize, 1), node.redial.count());
-    const r = node.redial.get(kept_id).?;
-    try std.testing.expectEqual(@as(i64, 5), r.at_ms);
-    try std.testing.expectEqual(@as(u8, 2), r.failures);
-}
-
 test "Node.rotateSwarmKey compiles" {
     std.testing.refAllDecls(Node);
     _ = &Node.rotateSwarmKey;
@@ -2064,6 +1684,65 @@ test "Node.collectGarbage skips open writes and retries recently deleted roots" 
     try testing.expectEqual(.ran, try node.collectGarbage());
     try testing.expect(!store.has(&deleted));
     try testing.expect(store.has(&live));
+}
+
+test "Node.collectGarbage keeps the folders that rescans did not store again" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "share/a/b");
+    try tmp.dir.createDirPath(io, "share/c");
+    try tmp.dir.writeFile(io, .{ .sub_path = "share/a/b/x.txt", .data = "x" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const share_path = try std.fs.path.join(allocator, &.{ path, "share" });
+    defer allocator.free(share_path);
+    const manifest_path = try std.fs.path.join(allocator, &.{ path, "manifest.json" });
+    defer allocator.free(manifest_path);
+    var store = try storage.engine.StorageEngine.init(allocator, path);
+    defer store.deinit();
+    const swarm = try fs.SwarmFolder.create(allocator, io, &store, .{ .bytes = @splat(1) }, "Test", manifest_path);
+    defer swarm.destroy();
+    swarm.reclaim_ready = true;
+    const shares = try fs.ShareIndex.create(allocator, io, &store);
+    defer shares.destroy();
+    try shares.add("share", share_path);
+    var node: Node = undefined;
+    node.allocator = allocator;
+    node.store = &store;
+    node.swarm = swarm;
+    node.shares = shares;
+    node.thumbs = null;
+    node.cache_running = .init(true);
+    node.gc_missing_share_roots = .init(false);
+    node.gc_waiting_for_sync = .init(false);
+
+    // Everything is old enough to go; only the share's tree holds it.
+    const gone = storage.block.Block.new("no file needs this");
+    try store.put(gone);
+    const Age = struct {
+        fn all(st: *storage.engine.StorageEngine) !void {
+            var it = st.root_dir.iterate();
+            while (try it.next(testing.io)) |e| {
+                if (e.name.len != 64) continue;
+                try st.root_dir.setTimestamps(testing.io, e.name, .{ .modify_timestamp = .{ .new = .fromNanoseconds(std.time.ns_per_s) } });
+            }
+        }
+    };
+    for (0..3) |round| {
+        try Age.all(&store);
+        // The second time one folder changes; the others are still not stored again.
+        if (round == 1) try tmp.dir.writeFile(io, .{ .sub_path = "share/c/new.txt", .data = "new" });
+        shares.rescanAll();
+        try testing.expectEqual(.ran, try node.collectGarbage());
+        try testing.expect(!store.has(&gone.cid));
+        var dirs = shares.scanner.dirs.valueIterator();
+        var n: usize = 0;
+        while (dirs.next()) |d| : (n += 1) try testing.expect(store.has(&d.cid));
+        try testing.expectEqual(@as(usize, 4), n);
+    }
 }
 
 test "Node.collectGarbage rechecks shares and peer merges, and pins the scan cutoff" {

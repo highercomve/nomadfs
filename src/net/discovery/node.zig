@@ -91,11 +91,11 @@ pub const Node = struct {
     relay_misses: std.AutoHashMapUnmanaged(id.NodeID, i64) = .empty,
     /// Devices this one depends on to reach the rest: its bootstrap peers and
     /// the relays it went through. Redialed without backoff when lost
-    /// (Node.dialKnownPeers). Guarded by `mutex`; the oldest is replaced.
+    /// (reconnect.zig). Guarded by `mutex`; the oldest is replaced.
     anchors: [max_anchors]?id.NodeID = .{null} ** max_anchors,
     next_anchor: usize = 0,
     /// Devices revoked since the maintenance loop last looked (node and device
-    /// IDs), so it forgets them (Node.rememberPeers). Guarded by `mutex`;
+    /// IDs), so it forgets them (reconnect.zig). Guarded by `mutex`;
     /// bounded, the oldest is dropped.
     revoked_queue: [max_revoked_queue]?id.NodeID = .{null} ** max_revoked_queue,
     next_revoked: usize = 0,
@@ -170,6 +170,23 @@ pub const Node = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         self.relay_misses.clearRetainingCapacity();
+    }
+
+    /// The anchors as they are now: what a sort compares by must not change
+    /// under it.
+    pub const AnchorSet = struct {
+        ids: [max_anchors]?id.NodeID,
+
+        pub fn has(self: AnchorSet, peer: id.NodeID) bool {
+            for (self.ids) |a| if (a) |known| if (known.eql(peer)) return true;
+            return false;
+        }
+    };
+
+    pub fn anchorSet(self: *Node) AnchorSet {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return .{ .ids = self.anchors };
     }
 
     /// Copies the anchors into `out`; returns how many.
@@ -720,6 +737,7 @@ pub const Node = struct {
                         node.allocator.free(v);
                     }
                     result_mutex.unlock();
+                    state.stop();
                 },
                 .closer_peers => |closer| {
                     defer node.allocator.free(closer);
@@ -748,61 +766,39 @@ pub const Node = struct {
         var state = try lookup_mod.LookupState.init(self.allocator, target, initial_peers);
         defer state.deinit();
 
-        // Workers write through pointers to these locals. runLookupRound joins
+        // Workers write through pointers to these locals. runLookup joins
         // every worker it starts, so none can outlive this frame.
         var result: ?[]u8 = null;
         var result_mutex = sync.Mutex{};
         errdefer if (result) |v| self.allocator.free(v);
-
-        while (!state.isFinished()) {
-            // No worker is running between rounds.
-            if (result) |v| return v;
-
-            const next_peers = try state.nextPeersToQuery();
-            defer self.allocator.free(next_peers);
-
-            if (next_peers.len == 0) {
-                if (state.in_flight.count() > 0) {
-                    sync.sleep(10 * std.time.ns_per_ms);
-                    continue;
-                }
-                break;
-            }
-
-            self.runLookupRound(&state, next_peers, lookupValueWorker, .{ target, &result, &result_mutex });
-        }
-
+        try self.runLookup(&state, lookupValueWorker, .{ target, &result, &result_mutex });
         return result;
     }
 
-    /// Queries `peers` in parallel and joins every worker it started before
-    /// returning. A peer whose worker cannot be spawned counts as failed.
-    fn runLookupRound(
-        self: *Node,
-        state: *lookup_mod.LookupState,
-        peers: []const kbucket.PeerInfo,
-        comptime worker: anytype,
-        extra_args: anytype,
-    ) void {
-        std.debug.assert(peers.len <= lookup_mod.Alpha);
+    /// Asks peers, up to Alpha at once, until `state` has no more to ask;
+    /// every worker is joined before it returns. Each goes on to the next
+    /// peer by itself, so one that doesn't answer holds up nobody else.
+    fn runLookup(self: *Node, state: *lookup_mod.LookupState, comptime worker: anytype, extra_args: anytype) !void {
+        if (state.best_peers.items.len == 0) return;
+        const Run = struct {
+            node: *Node,
+            state: *lookup_mod.LookupState,
+            extra: @TypeOf(extra_args),
 
-        var threads: [lookup_mod.Alpha]std.Thread = undefined;
-        var started: usize = 0;
-        defer for (threads[0..started]) |t| t.join();
-
-        for (peers) |peer| {
-            if (peer.id.eql(self.manager.node_id)) {
-                state.reportFailure(peer.id);
-                continue;
+            fn ask(run: *const @This(), _: usize) void {
+                while (run.state.takeNext()) |peer| {
+                    if (peer.id.eql(run.node.manager.node_id)) {
+                        run.state.reportFailure(peer.id);
+                        continue;
+                    }
+                    @call(.auto, worker, .{ run.node, run.state, peer } ++ run.extra);
+                }
             }
-            state.markInFlight(peer.id);
-            threads[started] = std.Thread.spawn(.{}, worker, .{ self, state, peer } ++ extra_args) catch |err| {
-                std.debug.print("Lookup: failed to spawn worker: {any}\n", .{err});
-                state.reportFailure(peer.id);
-                continue;
-            };
-            started += 1;
-        }
+        };
+        const run = Run{ .node = self, .state = state, .extra = extra_args };
+        sync.parallelFor(lookup_mod.Alpha, lookup_mod.Alpha, &run, Run.ask);
+        // Every worker is joined: nobody else touches `state`.
+        if (state.failure) |err| return err;
     }
 
     /// Sends STORE and waits for the peer's STORE_ACK.
@@ -1032,21 +1028,7 @@ pub const Node = struct {
         var state = try lookup_mod.LookupState.init(self.allocator, target, initial_peers);
         defer state.deinit();
 
-        while (!state.isFinished()) {
-            const next_peers = try state.nextPeersToQuery();
-            defer self.allocator.free(next_peers);
-
-            if (next_peers.len == 0) {
-                // Nothing to query right now.
-                if (state.in_flight.count() > 0) {
-                    sync.sleep(10 * std.time.ns_per_ms);
-                    continue;
-                }
-                break;
-            }
-
-            self.runLookupRound(&state, next_peers, lookupNodeWorker, .{target});
-        }
+        try self.runLookup(&state, lookupNodeWorker, .{target});
     }
 
     pub fn sendFindNode(self: *Node, addresses: []const network.Address, target: id.NodeID, peer_id: ?id.NodeID, via: *?network.Address) ![]kbucket.PeerInfo {

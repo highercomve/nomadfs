@@ -1,5 +1,6 @@
 const builtin = @import("builtin");
 const std = @import("std");
+const sync = @import("../sync.zig");
 
 /// Network Address abstraction compatible with Zig 0.16.
 pub const Address = struct {
@@ -144,6 +145,28 @@ pub const Stream = struct {
         if (builtin.os.tag == .windows) return;
         const one: c_int = 1;
         std.posix.setsockopt(self.inner.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
+    }
+
+    /// Whether this end's address is no longer one of this machine's (it
+    /// left that network): the connection is dead, though nothing will say
+    /// so for a while. Linux only; elsewhere false.
+    pub fn isStranded(self: Stream) bool {
+        if (builtin.os.tag != .linux) return false;
+        const linux = std.os.linux;
+        var addr: linux.sockaddr.storage = undefined;
+        var len: linux.socklen_t = @sizeOf(@TypeOf(addr));
+        if (linux.errno(linux.getsockname(@intCast(self.inner.socket.handle), @ptrCast(&addr), &len)) != .SUCCESS) return false;
+        // Only an address that is here can be bound.
+        switch (addr.family) {
+            linux.AF.INET => @as(*linux.sockaddr.in, @ptrCast(&addr)).port = 0,
+            linux.AF.INET6 => @as(*linux.sockaddr.in6, @ptrCast(&addr)).port = 0,
+            else => return false,
+        }
+        const rc = linux.socket(addr.family, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+        if (linux.errno(rc) != .SUCCESS) return false;
+        const fd: i32 = @intCast(rc);
+        defer _ = linux.close(fd);
+        return linux.errno(linux.bind(fd, @ptrCast(&addr), len)) == .ADDRNOTAVAIL;
     }
 
     pub fn read(self: Stream, buffer: []u8) !usize {
@@ -372,13 +395,107 @@ pub fn tcpConnectToAddress(address: Address) !Stream {
 }
 
 /// Like tcpConnectToAddress, but gives up after `timeout_ms` instead of
-/// waiting out the kernel's SYN retries (minutes on Linux). std.Io's connect
-/// timeout is not implemented in Zig 0.16, so Linux uses a non-blocking
-/// connect + poll; other targets fall back to the blocking connect.
+/// waiting out the kernel's SYN retries (minutes on Linux).
 pub fn tcpConnectToAddressTimeout(address: Address, timeout_ms: u32) !Stream {
-    std.debug.assert(timeout_ms > 0);
-    if (builtin.os.tag != .linux) return tcpConnectToAddress(address);
+    return (try tcpConnectToAny(&.{address}, timeout_ms, 0)).stream;
+}
 
+/// Most addresses one tcpConnectToAny takes.
+pub const max_connect_race = 8;
+
+/// The connection that won a tcpConnectToAny, and which address it is to.
+pub const Raced = struct { stream: Stream, index: usize };
+
+/// Connects to whichever of a host's `addresses` answers first. They start
+/// in order, each `stagger_ms` after the one before or as soon as one fails
+/// (RFC 8305), so an earlier address wins when it works and a dead one costs
+/// the stagger, not its whole timeout. Each gets `timeout_ms`; the losers
+/// are closed. The error is the last one seen.
+///
+/// std.Io's connect timeout is not implemented in Zig 0.16, so Linux uses
+/// non-blocking connects + poll; other targets fall back to one blocking
+/// connect after another.
+pub fn tcpConnectToAny(addresses: []const Address, timeout_ms: u32, stagger_ms: u32) !Raced {
+    std.debug.assert(timeout_ms > 0);
+    std.debug.assert(addresses.len > 0 and addresses.len <= max_connect_race);
+    if (builtin.os.tag != .linux) {
+        for (addresses[0 .. addresses.len - 1], 0..) |address, i| {
+            return .{ .stream = tcpConnectToAddress(address) catch continue, .index = i };
+        }
+        return .{ .stream = try tcpConnectToAddress(addresses[addresses.len - 1]), .index = addresses.len - 1 };
+    }
+
+    const linux = std.os.linux;
+    // One slot per started address; -1 once it failed (poll skips those).
+    var fds: [max_connect_race]linux.pollfd = undefined;
+    var deadlines: [max_connect_race]i64 = undefined;
+    var started: usize = 0;
+    var open: usize = 0;
+    defer for (fds[0..started]) |f| if (f.fd >= 0) {
+        _ = linux.close(f.fd);
+    };
+    var next_at = sync.monotonicMillis();
+    var last_err: anyerror = error.ConnectionTimedOut;
+    while (true) {
+        const now = sync.monotonicMillis();
+        for (fds[0..started], deadlines[0..started]) |*f, deadline| {
+            if (f.fd < 0 or now < deadline) continue;
+            _ = linux.close(f.fd);
+            f.fd = -1;
+            open -= 1;
+            last_err = error.ConnectionTimedOut;
+        }
+        if (started < addresses.len and (open == 0 or now >= next_at)) {
+            next_at = now + stagger_ms;
+            fds[started] = .{ .fd = -1, .events = linux.POLL.OUT, .revents = 0 };
+            deadlines[started] = now + timeout_ms;
+            if (startConnect(addresses[started])) |fd| {
+                fds[started].fd = fd;
+                open += 1;
+            } else |err| {
+                last_err = err;
+                next_at = now;
+            }
+            started += 1;
+            continue;
+        }
+        if (open == 0) return last_err;
+
+        var wake = if (started < addresses.len) next_at else std.math.maxInt(i64);
+        for (fds[0..started], deadlines[0..started]) |f, deadline| {
+            if (f.fd >= 0) wake = @min(wake, deadline);
+        }
+        const wait_ms = @max(wake - now, 0);
+        // Android's seccomp profile forbids the raw `poll` syscall (bionic
+        // only uses ppoll), so wait on ppoll even on desktop Linux.
+        var timeout: linux.timespec = .{
+            .sec = @intCast(@divTrunc(wait_ms, std.time.ms_per_s)),
+            .nsec = @intCast(@rem(wait_ms, std.time.ms_per_s) * std.time.ns_per_ms),
+        };
+        switch (linux.errno(linux.ppoll(&fds, @intCast(started), &timeout, null))) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => |err| return std.posix.unexpectedErrno(err),
+        }
+        for (fds[0..started], 0..) |*f, i| {
+            if (f.fd < 0 or f.revents == 0) continue;
+            if (finishConnect(f.fd)) {
+                const fd = f.fd;
+                f.fd = -1; // the caller's now
+                return .{ .stream = .{ .inner = .{ .socket = .{ .handle = fd, .address = addresses[i].ip } } }, .index = i };
+            } else |err| {
+                _ = linux.close(f.fd);
+                f.fd = -1;
+                open -= 1;
+                last_err = err;
+                next_at = now;
+            }
+        }
+    }
+}
+
+/// A non-blocking socket connecting to `address` (Linux). Caller closes it.
+fn startConnect(address: Address) !i32 {
     const linux = std.os.linux;
     const family: u32 = switch (address.ip) {
         .ip4 => linux.AF.INET,
@@ -405,38 +522,17 @@ pub fn tcpConnectToAddressTimeout(address: Address, timeout_ms: u32) !Stream {
             break :blk .{ @ptrCast(&sa6), @sizeOf(linux.sockaddr.in6) };
         },
     };
-
+    // Connected at once or not, the socket polls writable when it is.
     switch (linux.errno(linux.connect(fd, sa_ptr, sa_len))) {
-        .SUCCESS => {},
-        .INPROGRESS => try awaitConnect(fd, timeout_ms),
+        .SUCCESS, .INPROGRESS => return fd,
         else => |err| return connectErrno(err),
     }
-
-    // Back to blocking mode: the rest of the stack uses blocking I/O.
-    const flags = linux.fcntl(fd, linux.F.GETFL, 0);
-    const nonblock: usize = @as(u32, @bitCast(linux.O{ .NONBLOCK = true }));
-    _ = linux.fcntl(fd, linux.F.SETFL, flags & ~nonblock);
-
-    return .{ .inner = .{ .socket = .{ .handle = fd, .address = address.ip } } };
 }
 
-fn awaitConnect(fd: i32, timeout_ms: u32) !void {
+/// What a socket from startConnect came to, once it polls ready. Connected:
+/// back to blocking mode, as the rest of the stack uses it.
+fn finishConnect(fd: i32) !void {
     const linux = std.os.linux;
-    var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.OUT, .revents = 0 }};
-    // Android's seccomp profile forbids the raw `poll` syscall (bionic only
-    // uses ppoll), so wait on ppoll even on desktop Linux.
-    const timeout: linux.timespec = .{
-        .sec = @intCast(timeout_ms / std.time.ms_per_s),
-        .nsec = @intCast((timeout_ms % std.time.ms_per_s) * std.time.ns_per_ms),
-    };
-    const ready = linux.ppoll(&fds, 1, @constCast(&timeout), null);
-    switch (linux.errno(ready)) {
-        .SUCCESS => {},
-        .INTR => return error.ConnectionTimedOut,
-        else => |err| return std.posix.unexpectedErrno(err),
-    }
-    if (ready == 0) return error.ConnectionTimedOut;
-
     var so_error: i32 = 0;
     var len: linux.socklen_t = @sizeOf(i32);
     switch (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, @ptrCast(&so_error), &len))) {
@@ -444,6 +540,9 @@ fn awaitConnect(fd: i32, timeout_ms: u32) !void {
         else => |err| return std.posix.unexpectedErrno(err),
     }
     if (so_error != 0) return connectErrno(@enumFromInt(so_error));
+    const flags = linux.fcntl(fd, linux.F.GETFL, 0);
+    const nonblock: usize = @as(u32, @bitCast(linux.O{ .NONBLOCK = true }));
+    _ = linux.fcntl(fd, linux.F.SETFL, flags & ~nonblock);
 }
 
 fn connectErrno(err: std.os.linux.E) anyerror {

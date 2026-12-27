@@ -3,6 +3,41 @@
 All notable changes to NomadFS. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0, a minor version may break compatibility.
 
+## Unreleased
+
+### Changed
+
+- Devices come back in touch much faster after a start or a network change. Known devices are dialed
+  at the same time instead of one after another, all of a device's addresses race each other, and a
+  bootstrap peer that is down no longer holds up the rest. In a simulated swarm of 15 devices, 7 of
+  them gone, reconnecting went from 37 s to under 1 s on the same network, and from 51 s to about 2 s
+  through a relay. On macOS and Windows a device's own addresses are still tried one after another.
+- Changing networks (Wi-Fi to mobile data, another Wi-Fi) is noticed within a second on Linux and
+  Android, when the IPv4 address changes; the dead connections used to linger for up to a minute.
+- The Android app starts its node before counting the phone's photo folders.
+- Looking for new devices no longer waits for the ones that don't answer.
+- An idle node with a big shared folder uses far less CPU and no longer writes to the disk: folders
+  that didn't change are not stored again, and the pause between two looks at the shared folders grows
+  with how long one takes (30 seconds as before for most, a few minutes for a million files, 10
+  minutes at most). Changes in such a folder show up that much later on other devices.
+- **Map** on the Browse page shows your paired devices at once, as *checking*, *connected* or
+  *offline* with when they were last seen, instead of only the reachable ones.
+
+### Fixed
+
+- The Browse page never stopped painting while devices were connected, at 12 % of a core on a desktop:
+  the pulse on a device's icon started over with every check. It now plays once, when a device arrives.
+- Cleaning up deleted files read the whole block store from disks with a large read-ahead: on a
+  backup device, 81 GB in an hour. It now asks for a few KB per block.
+- A shared folder with several hundred thousand files was read and hashed again on every start, for
+  as long as that takes: its index was thrown away once it passed 64 MB.
+- Stopping or restarting the node no longer waits for a shared folder's scan to finish. Until it did,
+  the app looked online and the device was unreachable.
+
+### Added
+
+- `zig build swarm-sim` times discovery and reconnection in a swarm of Docker nodes.
+
 ## 0.8.4 - 2026-12-25
 
 Devices on 0.4.0 and later work together. The Browse page can now draw your devices as a live map,

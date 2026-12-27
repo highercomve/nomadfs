@@ -92,6 +92,10 @@ export async function ensureConfig() {
   return configPath;
 }
 
+/** Which paired devices a `discovery_status` reply says are connected: when
+ *  it changes, the reachable list is out of date. */
+export const connectedKey = (status) => (status?.known ?? []).filter((d) => d.state === "connected").map((d) => d.peer).sort().join();
+
 /** The mount's folder names: a paired device's label, or an unpaired device's claimed nickname with a
  *  fingerprint suffix, so an unpaired device never shows a paired device's name. */
 export const deviceTitle = (d) => d.mount_name || (d.trusted === true ? d.label : `Device ${d.fingerprint ? d.fingerprint.slice(0, 9) : (d.peer ? d.peer.slice(0, 8) : "")}`);

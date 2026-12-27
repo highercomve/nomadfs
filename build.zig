@@ -258,13 +258,22 @@ pub fn build(b: *std.Build) void {
 
     addLeakCheck(b, mod, exe, target);
 
+    // zig build swarm-sim: 15 real nodes on two Docker networks and a relay;
+    // fails when finding each other, or coming back, takes too long.
+    const sim = b.addSystemCommand(&.{"bash"});
+    sim.addFileArg(b.path("scripts/swarm-sim.sh"));
+    sim.addArtifactArg(exe);
+    sim.has_side_effects = true;
+    const sim_step = b.step("swarm-sim", "Time discovery and reconnection in a swarm of Docker nodes (Linux; needs Docker)");
+    sim_step.dependOn(&sim.step);
+
     // zig build atlas: writes zig-out/atlas (ATLAS.md, api.md, atlas.json,
     // deps.mmd, files.dot). `zig build atlas -- --check` fails on layer breaks.
     _ = zigatlas.addAtlasStep(b, .{
         .roots = &.{ "src", "nomadfs-gui/src" },
         .layers = &.{
             .{ .name = "frontend", .paths = &.{ "src/main.zig", "src/leak_check.zig", "src/swarm_cli.zig", "src/mobile", "nomadfs-gui/src" }, .thin = true },
-            .{ .name = "node", .paths = &.{ "src/root.zig", "src/node.zig", "src/settings.zig", "src/key_rotation.zig", "src/node_info.zig", "src/webdav.zig", "src/webdav", "src/webdav_mount.zig", "src/swarm_api.zig" } },
+            .{ .name = "node", .paths = &.{ "src/root.zig", "src/node.zig", "src/reconnect.zig", "src/settings.zig", "src/key_rotation.zig", "src/node_info.zig", "src/webdav.zig", "src/webdav", "src/webdav_mount.zig", "src/swarm_api.zig" } },
             .{ .name = "fs", .paths = &.{"src/fs"} },
             // Pictures to thumbnails: std and the vendored stb only.
             .{ .name = "codec", .paths = &.{"src/codec"} },

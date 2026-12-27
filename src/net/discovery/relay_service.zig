@@ -42,7 +42,10 @@ pub fn Relay(comptime Node: type) type {
                     if (sync.monotonicMillis() < until) return error.NoRelay;
                 }
             }
+            const changes = self.manager.network_changes.load(.acquire);
             const conn = dialThroughRelayOnce(self, target) catch |err| {
+                // Cut short by this device changing networks: no miss.
+                if (self.manager.network_changes.load(.acquire) != changes) return err;
                 self.mutex.lock();
                 defer self.mutex.unlock();
                 const now = sync.monotonicMillis();
@@ -64,6 +67,13 @@ pub fn Relay(comptime Node: type) type {
                 for (conns) |c| c.deinit();
                 self.allocator.free(conns);
             }
+            // Known relays first: another device may take seconds to find out
+            // that it can't reach the target either.
+            std.mem.sort(network.Connection, conns, self.anchorSet(), struct {
+                fn before(anchors: Node.AnchorSet, a: network.Connection, b: network.Connection) bool {
+                    return anchors.has(a.getRemoteNodeID()) and !anchors.has(b.getRemoteNodeID());
+                }
+            }.before);
             for (conns) |via| {
                 if (via.getRemoteNodeID().eql(target)) continue;
                 if (via.getPeerAddress().isUnspecified()) continue; // relays don't chain

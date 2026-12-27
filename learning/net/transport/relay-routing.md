@@ -71,7 +71,7 @@ Four ideas are common to all three:
 | :--- | :--- | :--- |
 | Unreachable side | the 30 s maintenance loop redials remembered devices, which includes the public node | not deliberate: subject to the 30 s round, dial backoff (30 s up to 2 min) and the 5-minute idle reaper |
 | Finding the relay | the dialer asks each connected device in turn (`dialThroughRelayOnce`) | no "reachable via R" anywhere; order is whatever `liveConnections` returns |
-| When the relay is tried | after every direct address times out, one by one (3 s each); a device with 8 addresses costs 24 s | relay last, and slow to get to |
+| When the relay is tried | after the race between the direct addresses fails: about 3 s, 5 s with 8 addresses that never answer | relay last |
 | Keepalive | none: no TCP keepalive, Yamux answers PING but never sends one | a connection killed by a carrier NAT looks open until a write fails |
 | Relayed devices | not in the routing table, not remembered (`rememberPeers` saves the routing table) | second-class: fixed for listing and dialing (section 1), still not remembered |
 | Negative caches | relay misses 60 s; dial backoff 30 s to 2 min | one failed attempt can hide a device for minutes |

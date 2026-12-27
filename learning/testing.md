@@ -13,6 +13,7 @@ separate harnesses for the mobile bindings.
 | `zig build test-exe` | `test` blocks reachable from `src/main.zig` |
 | `zig build test-int` | `tests/runner.zig` (integration suite) |
 | `zig build leak-check` | Real nodes on a heap that lists leaks (not part of `test`; about a minute) |
+| `zig build swarm-sim` | 15 real nodes on Docker networks, timed (not part of `test`; under a minute) |
 
 The steps are chained on purpose (`run_exe_tests` depends on
 `run_mod_tests`, integration on both): several tests bind real TCP ports on
@@ -63,6 +64,25 @@ commands that end with `std.process.exit` aren't covered.
 
 Tracking is slow, so nothing that ships has it: only that root file turns it
 on, the program is never installed, and there is no build option for it.
+
+### How fast a swarm finds itself
+
+`zig build swarm-sim` runs `scripts/swarm-sim.sh` with the CLI node: two Docker
+networks that drop each other's packets, one node (the relay) on both, and a
+probe whose connections are timed.
+
+- **discover**: every node knows only its bootstrap peers. The probe must be
+  connected to its whole network, and reach the other one through the relay.
+- **reconnect**: the probe stops; its first bootstrap peer and five devices are
+  stopped and one is frozen (it accepts connections and says nothing). The
+  probe starts again and must be back with the devices that are left.
+- **new network**: the probe loses its address and gets another one, like a phone
+  that changes Wi-Fi.
+- **late relay**: the same, with a relay that answers a second late.
+
+The step fails past the limits at the top of the script (`HOME_MS`, `AWAY_MS`,
+`DISCOVER_MS`, and `HOME_LIVE`, `GONE`, `AWAY` for the size). To compare with
+another build: `SIM_REPORT_ONLY=1 scripts/swarm-sim.sh <nomadfs>`.
 
 ## 3. Integration Suite (`tests/`)
 

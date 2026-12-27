@@ -85,8 +85,11 @@ ID.
 A peer record can hold up to 8 addresses
 ([Chapter 2.2](../discovery/kbucket.md)). `connectToPeerMulti` sorts a copy
 by `network.addressPriority` (`src/net/transport/mod.zig`,
-`src/net/local_addrs.zig`) and tries each in turn, returning
-`error.AllAddressesFailed` if none works.
+`src/net/local_addrs.zig`) and races them (`compat.tcpConnectToAny`): each gets
+a 250 ms head start over the next, less if it fails sooner, and 3 s to answer.
+The first to connect wins; if the handshake then shows another device, the rest
+race again. `error.AllAddressesFailed` if none works. macOS and Windows, whose
+connects can't be bounded yet, still try one after another.
 
 The classifier assigns one of four tiers:
 

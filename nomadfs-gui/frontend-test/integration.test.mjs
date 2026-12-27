@@ -152,6 +152,17 @@ test('the Browse device list follows the cache: a new node session empties it, a
   assert.equal(rows.length, 1);
   assert.equal(state.devices()[0].shares.length, 1);
 
+  // Only when it was last scanned differs, as in every reply: the row stays,
+  // or its arrival pulse would start over and the page never stop painting.
+  list.children = rows;
+  const [before] = rows;
+  remoteDevices = [{ ...remoteDevices[0], shares: [{ name: 'Music', size: 5, cid: 'c', mtime: 99 }] }];
+  state.setDevices(remoteDevices, state.devicesTicket());
+  assert.equal(rows[0], before, 'the same row, not a new one');
+  remoteDevices = [{ ...remoteDevices[0], shares: [{ name: 'Music', size: 50_000, cid: 'd', mtime: 100 }] }];
+  state.setDevices(remoteDevices, state.devicesTicket());
+  assert.notEqual(rows[0], before, 'a change the row shows redraws it');
+
   // The swarm key rotates (a new node session): the old row goes at once.
   state.setRunning(true, 'rotated');
   assert.equal(rows.length, 0, 'no stale row left to click');

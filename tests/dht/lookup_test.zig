@@ -27,40 +27,48 @@ test "dht: iterative lookup state management" {
     var state = try lookup.LookupState.init(allocator, target, &.{ p1, p2 });
     defer state.deinit();
 
-    // 1. Initial state
-    try std.testing.expect(!state.isFinished());
+    // 1. The closest first (0x80 is closer to 0xff than 0x10), each once
+    try std.testing.expect(state.takeNext().?.id.eql(p2.id));
+    try std.testing.expect(state.takeNext().?.id.eql(p1.id));
 
-    // 2. Get next peers to query (should be p2 then p1 based on XOR distance to 0xff...)
-    const to_query = try state.nextPeersToQuery();
-    defer allocator.free(to_query);
-
-    try std.testing.expectEqual(@as(usize, 2), to_query.len);
-    try std.testing.expect(to_query[0].id.eql(p2.id)); // 0x80 is closer to 0xff than 0x10
-
-    // 3. Report a reply with even closer peers
+    // 2. Report a reply with an even closer peer
     const p3 = kbucket.PeerInfo{
         .id = id.NodeID{ .bytes = [_]u8{0xf0} ** 32 },
         .addresses = .{try compat.Address.parseIp("127.0.0.1", 9003)} ++ .{undefined} ** (kbucket.MAX_PEER_ADDRESSES - 1),
         .addrs_count = 1,
         .last_seen = 0,
     };
-
     try state.reportReply(p2.id, &.{p3});
 
     // p3 should now be at the top
     try std.testing.expect(state.best_peers.items[0].info.id.eql(p3.id));
     try std.testing.expect(state.best_peers.items[0].queried == false);
 
-    // 4. Query p3
-    const to_query2 = try state.nextPeersToQuery();
-    defer allocator.free(to_query2);
-    try std.testing.expectEqual(@as(usize, 2), to_query2.len);
-    try std.testing.expect(to_query2[0].id.eql(p3.id));
-    try std.testing.expect(to_query2[1].id.eql(p1.id));
+    // 3. It is next while p1 still hasn't answered: a slow peer holds up nobody
+    try std.testing.expect(state.takeNext().?.id.eql(p3.id));
+    try state.reportReply(p3.id, &.{p2}); // known already: not asked again
 
-    // 5. Finish
-    try state.reportReply(p3.id, &.{});
-    try state.reportReply(p1.id, &.{});
+    // 4. Over once the last one answers or fails
+    state.reportFailure(p1.id);
+    try std.testing.expect(state.takeNext() == null);
+}
 
-    try std.testing.expect(state.isFinished());
+test "dht: a stopped lookup asks nobody else" {
+    const peer = kbucket.PeerInfo{ .id = .{ .bytes = [_]u8{0x10} ** 32 }, .last_seen = 0 };
+    var state = try lookup.LookupState.init(std.testing.allocator, .{ .bytes = [_]u8{0xff} ** 32 }, &.{peer});
+    defer state.deinit();
+    state.stop();
+    try std.testing.expect(state.takeNext() == null);
+}
+
+test "dht: a lookup out of memory ends and says so" {
+    const peer = kbucket.PeerInfo{ .id = .{ .bytes = [_]u8{0x10} ** 32 }, .last_seen = 0 };
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var state = try lookup.LookupState.init(failing.allocator(), .{ .bytes = [_]u8{0xff} ** 32 }, &.{peer});
+    defer state.deinit();
+    try std.testing.expect(state.takeNext() != null);
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, state.reportReply(peer.id, &.{}));
+    try std.testing.expect(state.takeNext() == null);
+    try std.testing.expectEqual(error.OutOfMemory, state.failure.?);
 }

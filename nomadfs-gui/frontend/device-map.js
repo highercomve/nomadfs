@@ -1,5 +1,6 @@
 import { $, ICONS, svg } from "./core.js";
-import { devices, deviceBadge, deviceTitle, isRunning, isStarting, nodeSession } from "./state.js";
+import { timeAgo } from "./format.js";
+import { connectedKey, devices, deviceBadge, deviceTitle, isRunning, isStarting, nodeSession } from "./state.js";
 
 const phases = {
   waiting: "Waiting for the next discovery round",
@@ -10,6 +11,11 @@ const phases = {
 };
 
 let openPeer = null;
+let refreshDevices = null;
+// The paired devices as the last status reply said, reachable or not: they
+// show at once, while the node is still dialing them.
+let known = [];
+let connected = "";
 let timer;
 // Each opening counts: a status reply from an earlier opening is not shown,
 // and does not hold back this one's first request.
@@ -20,9 +26,14 @@ let previous = new Map();
 let graphKey;
 const clock = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
 
-export function openDeviceMap(onOpen) {
+/** `onOpen(device)`: a reachable device was picked. `onRefresh()`: a device
+ *  connected or went away, so the reachable list is out of date. */
+export function openDeviceMap(onOpen, onRefresh = () => {}) {
   if (openPeer) return;
   openPeer = onOpen;
+  refreshDevices = onRefresh;
+  known = [];
+  connected = "";
   opening++;
   // Another node session's log is not this one's. Devices already reachable
   // when the map opens did not just arrive, so they are not logged.
@@ -48,6 +59,8 @@ export function updateDeviceMap() {
     session = nodeSession();
     clearActivity();
     previous = new Map();
+    known = [];
+    connected = "";
     showDiscovery(null);
   }
   for (const [peer, title] of current) {
@@ -57,14 +70,33 @@ export function updateDeviceMap() {
     if (!current.has(peer)) addActivity(title, "became unreachable");
   }
   previous = current;
-  $("device-map-empty").hidden = !isRunning() || peers.length > 0;
-  const key = JSON.stringify(peers.map((d) => [d.peer, deviceTitle(d), deviceBadge(d)]));
+  // The node hears of a lost connection before the reachable list does.
+  const lost = new Set(known.filter((d) => d.state !== "connected").map((d) => d.peer));
+  const shown = peers.filter((d) => !lost.has(d.peer));
+  const others = isRunning() ? known.filter((d) => lost.has(d.peer) || !current.has(d.peer)).sort((a, b) => a.label.localeCompare(b.label) || a.peer.localeCompare(b.peer)) : [];
+  $("device-map-empty").hidden = !isRunning() || shown.length + others.length > 0;
+  const key = JSON.stringify([shown.map((d) => [d.peer, deviceTitle(d), deviceBadge(d)]), others.map((d) => [d.peer, d.label, knownBadge(d)])]);
   if (key === graphKey) return;
   graphKey = key;
-  $("device-map-peers").replaceChildren(...peers.map(peerNode));
+  $("device-map-peers").replaceChildren(...shown.map((d) => peerNode(d)), ...others.map((d) => knownNode(d)));
 }
 
-function peerNode(peer) {
+function knownBadge(d) {
+  if (d.state === "connected") return "Connected, asking what it shares…";
+  if (d.state === "checking") return "Checking…";
+  return d.last_seen > 0 ? `Offline · seen ${timeAgo(d.last_seen * 1000)}` : "Offline";
+}
+
+/** A paired device with nothing to open yet. */
+function knownNode(d) {
+  const item = peerNode({ peer: d.peer, trusted: true, label: d.label }, knownBadge(d));
+  const [button] = item.children;
+  button.disabled = true;
+  button.dataset.state = d.state;
+  return item;
+}
+
+function peerNode(peer, badge = deviceBadge(peer)) {
   const item = document.createElement("li");
   const button = document.createElement("button");
   button.type = "button";
@@ -73,7 +105,7 @@ function peerNode(peer) {
   const name = document.createElement("strong");
   name.textContent = deviceTitle(peer);
   const state = document.createElement("small");
-  state.textContent = deviceBadge(peer);
+  state.textContent = badge;
   label.append(name, state);
   button.append(svg(ICONS.device), label);
   button.addEventListener("click", () => openPeer?.(devices().find((d) => d.peer === peer.peer) ?? peer));
@@ -127,5 +159,13 @@ async function pollDiscovery() {
   if (!isCurrent()) return;
   // null: the backend has no running node (the page has yet to hear it stopped).
   showDiscovery(status);
+  known = status?.known ?? [];
+  updateDeviceMap();
+  // Connections come and go before the page's slower device poll hears.
+  const now = connectedKey(status);
+  if (now !== connected) {
+    connected = now;
+    refreshDevices();
+  }
   if (!status) $("device-map-status").textContent = "Discovery status unavailable";
 }

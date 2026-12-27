@@ -338,6 +338,53 @@ pub fn addressPriority(addr: Address) u8 {
     };
 }
 
+/// Puts `addrs` in the order to dial them: by addressPriority, but the LAN
+/// addresses of networks this device isn't on (it left home) after all the
+/// others. Those of one kind keep their order (the last seen first).
+pub fn sortForDialing(addrs: []Address) void {
+    var nets: [32]Net = undefined;
+    sortForNets(addrs, nets[0..listNets(&nets)]);
+}
+
+/// No `nets`: unknown, so no address is known to be elsewhere.
+fn sortForNets(addrs: []Address, nets: []const Net) void {
+    std.mem.sort(Address, addrs, nets, struct {
+        fn rank(here: []const Net, addr: Address) u8 {
+            const elsewhere = here.len > 0 and classify(addr) == .private and addr.ip == .ip4 and !onLinkNets(addr.ip.ip4.bytes, here);
+            return if (elsewhere) addressPriority(Address.initIp4(.{ 8, 8, 8, 8 }, 1)) + 1 else addressPriority(addr);
+        }
+        fn before(here: []const Net, a: Address, b: Address) bool {
+            return rank(here, a) < rank(here, b);
+        }
+    }.before);
+}
+
+/// Changes when this device joins or leaves an IPv4 network; 0 with none.
+pub fn fingerprint() u64 {
+    var nets: [32]Net = undefined;
+    var sum: u64 = 0;
+    // Added up: the system lists them in no particular order.
+    for (nets[0..listNets(&nets)]) |net| sum +%= std.hash.Wyhash.hash(1, &net.addr);
+    return sum;
+}
+
+test "dial order: LAN addresses of another network go last" {
+    const home = Address.initIp4(.{ 192, 168, 1, 5 }, 1);
+    const office = Address.initIp4(.{ 10, 0, 0, 5 }, 1);
+    const tailscale = Address.initIp4(.{ 100, 64, 0, 5 }, 1);
+    const public = Address.initIp4(.{ 8, 8, 4, 4 }, 1);
+    var nets: [1]Net = undefined;
+    var n: usize = 0;
+    addNet(&nets, &n, .{ 10, 0, 0, 9 }, .{ 255, 255, 255, 0 });
+    var addrs = [_]Address{ public, home, tailscale, office };
+    sortForNets(&addrs, nets[0..n]);
+    for ([_]Address{ office, tailscale, public, home }, addrs) |want, got| try std.testing.expect(want.eql(got));
+    // Not known where this device is: only the kind counts.
+    addrs = .{ public, home, tailscale, office };
+    sortForNets(&addrs, &.{});
+    for ([_]Address{ home, office, tailscale, public }, addrs) |want, got| try std.testing.expect(want.eql(got));
+}
+
 test "address classification includes mapped IPv4 and IPv6 scopes" {
     const Case = struct { ip: []const u8, port: u16 = 9, scope: Scope };
     const cases = [_]Case{

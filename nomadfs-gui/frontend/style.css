@@ -987,7 +987,10 @@ h2 { font-size: 19px; font-weight: 650; letter-spacing: -.25px; font-variation-s
   cursor: pointer;
 }
 #device-map-peers button[data-trusted="false"] { border-style: dashed; }
-#device-map-peers button:hover { border-color: var(--oasis-hi); }
+#device-map-peers button:disabled { border-style: dotted; cursor: default; }
+#device-map-peers button:disabled svg { fill: var(--md-on-surface-variant); }
+#device-map-peers button:disabled strong { color: var(--md-on-surface-variant); }
+#device-map-peers button:hover:not(:disabled) { border-color: var(--oasis-hi); }
 #device-map-peers svg { flex: 0 0 16px; width: 16px; fill: var(--oasis-hi); }
 #device-map-peers strong { display: block; font-size: 13px; overflow-wrap: anywhere; }
 #device-map-peers small { display: block; font-size: 11px; color: var(--md-on-surface-variant); }
@@ -1068,8 +1071,9 @@ h2 { font-size: 19px; font-weight: 650; letter-spacing: -.25px; font-variation-s
   position: absolute;
   inset: -1px;
   border-radius: 50%;
-  animation: signal 3s ease-out 3;
 }
+/* Once, when it becomes reachable: not on every redraw. */
+.row-icon.device.arrived::after { animation: signal 3s ease-out 3; }
 .crumbs { font-family: var(--mono); font-size: 11px; letter-spacing: .4px; }
 .crumbs button { font-family: var(--mono); font-size: 11.5px; color: var(--amber); }
 .mount-status[data-state="on"] .dot { background: var(--oasis-hi); animation: signal 2.6s ease-out 3; }
@@ -1153,8 +1157,8 @@ body[data-view] main > [data-view] + [data-view] { animation-delay: .07s; }
     height: 7px;
     margin-top: -3.5px;
     border-radius: 50%;
-    animation: signal 2.8s ease-out 3;
   }
+  #nav-devices .nav-item.arrived::after { animation: signal 2.8s ease-out 3; }
   #nav-devices .nav-item.active::before { background: var(--oasis-hi); box-shadow: 0 0 0 4px rgb(92 225 230 / .18); }
   #nav-devices .nav-item.active { background: linear-gradient(90deg, rgb(46 196 182 / .14), transparent 85%); }
   .nav-heading { margin: 22px 0 6px 34px; font-size: 10px; letter-spacing: 1.6px; color: var(--dust); }

@@ -17,6 +17,8 @@ pub const ConnectionManager = struct {
         conn: network.Connection,
         last_active: i64,
         handler_thread: ?std.Thread = null,
+        /// Opened by this device (openSession).
+        dialed: bool = false,
     };
 
     pub const max_connections = 256;
@@ -56,6 +58,12 @@ pub const ConnectionManager = struct {
     /// that lost one reconnects at once rather than on its next round
     /// (Node's maintenance loop watches it).
     lost: std.atomic.Value(u32) = .init(0),
+    /// Counts the times this device joined another network (Node's
+    /// maintenance loop reconnects at once).
+    network_changes: std.atomic.Value(u32) = .init(0),
+    /// The networks it was on when last looked (local_addrs.fingerprint).
+    /// Reaper thread only, once it runs.
+    networks: u64 = 0,
     traffic: tcp.TrafficCounters = .{},
     /// Devices that just failed every address and the relay: dialing them
     /// again fails at once until `until_ms`, so a device that is gone (an
@@ -163,6 +171,7 @@ pub const ConnectionManager = struct {
         self.handshakes.restart();
 
         self.running.store(true, .release);
+        self.networks = local_addrs.fingerprint();
         self.reaper_thread = try std.Thread.spawn(.{}, ConnectionManager.runReaper, .{self});
 
         // Start mDNS
@@ -293,33 +302,58 @@ pub const ConnectionManager = struct {
         }
     }
 
+    /// When this device left or joined a network: what was tied to the old
+    /// one is ended now. It would look alive for most of a minute, and keep
+    /// whoever waits on it from going on.
+    /// `now`: local_addrs.fingerprint().
+    fn lookAtNetworks(self: *ConnectionManager, now: u64) void {
+        if (now == self.networks) return;
+        self.networks = now;
+        self.maintainConnections();
+        self.handshakes.abortStranded();
+        if (now == 0) return; // on none: nobody to dial yet
+        std.debug.print("network: changed; reconnecting\n", .{});
+        _ = self.network_changes.fetchAdd(1, .acq_rel);
+    }
+
+    /// Upkeep of every connection: closes the ones found dead.
+    fn maintainConnections(self: *ConnectionManager) void {
+        // Maintenance may send resets. Keep references, but never keep
+        // the pool locked across transport writes or shutdown cannot run.
+        var active: [max_connections]network.Connection = undefined;
+        self.mutex.lock();
+        var active_count: usize = 0;
+        for (self.connections.items) |mc| {
+            const vtable = mc.conn.vtable orelse continue;
+            if (vtable.maintain == null) continue;
+            mc.conn.retain();
+            active[active_count] = mc.conn;
+            active_count += 1;
+        }
+        self.mutex.unlock();
+        for (active[0..active_count]) |conn| {
+            conn.maintain();
+            conn.deinit();
+        }
+    }
+
     fn runReaper(self: *ConnectionManager) void {
+        const network_look_ms = 1000;
+        var until_look: i64 = network_look_ms;
         while (self.running.load(.acquire)) {
             // Sleep in small increments
             const sleep_interval = 100; // ms
             var total_slept: u64 = 0;
             while (total_slept < self.reap_interval_ms and self.running.load(.acquire)) : (total_slept += sleep_interval) {
                 sync.sleep(sleep_interval * std.time.ns_per_ms);
+                until_look -= sleep_interval;
+                if (until_look > 0) continue;
+                until_look = network_look_ms;
+                self.lookAtNetworks(local_addrs.fingerprint());
             }
             if (!self.running.load(.acquire)) break;
 
-            // Maintenance may send resets. Keep references, but never keep
-            // the pool locked across transport writes or shutdown cannot run.
-            var active: [max_connections]network.Connection = undefined;
-            self.mutex.lock();
-            var active_count: usize = 0;
-            for (self.connections.items) |mc| {
-                const vtable = mc.conn.vtable orelse continue;
-                if (vtable.maintain == null) continue;
-                mc.conn.retain();
-                active[active_count] = mc.conn;
-                active_count += 1;
-            }
-            self.mutex.unlock();
-            for (active[0..active_count]) |conn| {
-                conn.maintain();
-                conn.deinit();
-            }
+            self.maintainConnections();
 
             self.mutex.lock();
             var i: usize = 0;
@@ -532,7 +566,10 @@ pub const ConnectionManager = struct {
     pub fn addConnection(self: *ConnectionManager, conn: network.Connection) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        return self.addConnectionLocked(conn, false);
+    }
 
+    fn addConnectionLocked(self: *ConnectionManager, conn: network.Connection, dialed: bool) !void {
         if (self.stopping) return error.ManagerStopping;
         if (self.connections.items.len >= max_connections) {
             conn.close();
@@ -551,6 +588,7 @@ pub const ConnectionManager = struct {
             .conn = conn,
             .last_active = sync.timestamp(),
             .handler_thread = handler_thread,
+            .dialed = dialed,
         });
         self.clearBackoffLocked(conn.getRemoteNodeID());
     }
@@ -689,8 +727,9 @@ pub const ConnectionManager = struct {
             if (self.existingConnection(target)) |conn| return conn;
             if (self.dialBackedOff(target)) return error.PeerUnreachable;
         }
+        const changes = self.network_changes.load(.acquire);
         const conn = self.dialAny(addresses, swarm_key, remote_node_id) catch |err| {
-            if (remote_node_id) |target| self.noteDialFailed(target);
+            if (remote_node_id) |target| self.noteDialFailed(target, changes);
             return err;
         };
         return conn;
@@ -699,11 +738,27 @@ pub const ConnectionManager = struct {
     fn dialAny(self: *ConnectionManager, addresses: []const network.Address, swarm_key: []const u8, remote_node_id: ?id.NodeID) !network.Connection {
         const direct_err = if (self.connectDirect(addresses, swarm_key, remote_node_id)) |conn| return conn else |err| err;
         const target = remote_node_id orelse return direct_err;
-        const dialer = self.relay_dialer orelse return direct_err;
-        if (target.eql(self.node_id)) return direct_err;
+        return self.dialRelay(target) catch direct_err;
+    }
+
+    fn dialRelay(self: *ConnectionManager, target: id.NodeID) !network.Connection {
+        const dialer = self.relay_dialer orelse return error.NoRelay;
+        if (target.eql(self.node_id)) return error.NoRelay;
         return dialer.dialFn(dialer.ctx, target) catch |err| {
             std.debug.print("ConnectionManager: no relay reaches {x}: {any}\n", .{ target.bytes[0..4], err });
-            return direct_err;
+            return err;
+        };
+    }
+
+    /// The rest of connectToPeerMulti for a caller whose connectDirect to
+    /// `target` just failed: the connection there is by now, or one through
+    /// another device. Failing starts `target`'s dial backoff.
+    pub fn connectRelayed(self: *ConnectionManager, target: id.NodeID) !network.Connection {
+        if (self.existingConnection(target)) |conn| return conn;
+        const changes = self.network_changes.load(.acquire);
+        return self.dialRelay(target) catch |err| {
+            self.noteDialFailed(target, changes);
+            return err;
         };
     }
 
@@ -718,9 +773,12 @@ pub const ConnectionManager = struct {
         return false;
     }
 
-    fn noteDialFailed(self: *ConnectionManager, peer: id.NodeID) void {
+    /// `changes`: network_changes when the dial began. A dial that this
+    /// device changing networks cut short says nothing about `peer`.
+    fn noteDialFailed(self: *ConnectionManager, peer: id.NodeID, changes: u32) void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        if (self.network_changes.load(.acquire) != changes) return;
         const now = sync.monotonicMillis();
         // Its slot, else a free one, else the one that ends soonest.
         var slot = &self.dial_backoff[0];
@@ -787,38 +845,57 @@ pub const ConnectionManager = struct {
         return out.toOwnedSlice(allocator);
     }
 
+    /// A handshake's time while the device has other addresses to try.
+    const impatient_handshake_ms: i64 = 2000;
+    /// Enough for a slow link: a handshake is two round trips.
+    const min_handshake_ms: i64 = 1000;
+    /// The time for handshakes on connections this device opens, for all of
+    /// a device's addresses together. They connected within
+    /// tcp.connect_timeout_ms, so the link is not that slow: a frozen device
+    /// is, and a dial round lasts as long as its slowest dial.
+    const dial_handshake_ms: u32 = 5000;
+
     /// connectToPeerMulti without the relay: only the addresses given (a
     /// relay dialing on another device's behalf, so relays never chain).
     pub fn connectDirect(self: *ConnectionManager, addresses: []const network.Address, swarm_key: []const u8, remote_node_id: ?id.NodeID) !network.Connection {
-        // 1. Check existing connections first
-        {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            if (self.stopping) return error.ManagerStopping;
-            if (self.findConnectionKindLocked(addresses, remote_node_id, true)) |c| return c;
-        }
+        if (self.transport_type != .tcp) return error.QuicNotImplemented;
+        if (try self.reusable(addresses, remote_node_id)) |c| return c;
 
-        // 2. Try dialing each address (Sorted by Priority)
-        // Make a mutable copy to sort
+        // Best kind of address first, in a copy.
         const sorted_addrs = try self.allocator.dupe(network.Address, addresses);
         defer self.allocator.free(sorted_addrs);
 
-        const SortCtx = struct {
-            pub fn lessThan(_: @This(), a: network.Address, b: network.Address) bool {
-                return local_addrs.addressPriority(a) < local_addrs.addressPriority(b);
-            }
-        };
-        std.mem.sort(network.Address, sorted_addrs, SortCtx{}, SortCtx.lessThan);
+        local_addrs.sortForDialing(sorted_addrs);
 
-        for (sorted_addrs) |addr| {
-            // Port 0, multicast, link-local and the like can't be a peer.
-            if (local_addrs.classify(addr) == .invalid) continue;
-            if (self.connectToPeer(addr, swarm_key, remote_node_id)) |conn| {
-                return conn;
-            } else |err| {
-                std.debug.print("ConnectionManager: Failed to dial {f}: {any}\n", .{ addr, err });
+        // Port 0, multicast, link-local and the like can't be a peer; they
+        // sort last.
+        var left = sorted_addrs;
+        while (left.len > 0 and local_addrs.classify(left[left.len - 1]) == .invalid) left.len -= 1;
+
+        // The first to answer wins; one that then turns out to be another
+        // device is dropped and the rest race again. One that connects and
+        // says nothing (a frozen device, some other program) gets only part
+        // of the handshake time there is for them all.
+        var budget_ms: i64 = @min(self.handshake_timeout_ms, dial_handshake_ms);
+        while (left.len > 0 and budget_ms > 0) {
+            if (try self.reusable(addresses, remote_node_id)) |c| return c;
+            const racing = left[0..@min(left.len, network.compat.max_connect_race)];
+            const raced = tcp.race(racing) catch |err| {
+                for (racing) |addr| std.debug.print("ConnectionManager: Failed to dial {f}: {any}\n", .{ addr, err });
+                left = left[racing.len..];
                 continue;
-            }
+            };
+            const addr = racing[raced.index];
+            // A share for each address left, so that a later one gets a try;
+            // most of many are dead and need none, so not too small a one.
+            const share_ms = @divTrunc(budget_ms, @as(i64, @intCast(left.len)));
+            const timeout_ms = @min(budget_ms, if (left.len > 1) std.math.clamp(share_ms, min_handshake_ms, impatient_handshake_ms) else budget_ms);
+            const started = sync.monotonicMillis();
+            const err = if (self.openSession(raced.stream, addr, swarm_key, remote_node_id, @intCast(timeout_ms))) |conn| return conn else |err| err;
+            budget_ms -= sync.monotonicMillis() - started;
+            std.debug.print("ConnectionManager: Failed to dial {f}: {any}\n", .{ addr, err });
+            std.mem.copyForwards(network.Address, left[raced.index .. left.len - 1], left[raced.index + 1 ..]);
+            left.len -= 1;
         }
 
         return error.AllAddressesFailed;
@@ -826,36 +903,55 @@ pub const ConnectionManager = struct {
 
     /// Returns a connection reference the caller must deinit().
     pub fn connectToPeer(self: *ConnectionManager, address: network.Address, swarm_key: []const u8, remote_node_id: ?id.NodeID) !network.Connection {
-        {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            if (self.stopping) return error.ManagerStopping;
-            if (self.findConnectionKindLocked(&.{address}, remote_node_id, true)) |c| return c;
+        if (self.transport_type != .tcp) return error.QuicNotImplemented;
+        if (try self.reusable(&.{address}, remote_node_id)) |c| return c;
+        const raced = try tcp.race(&.{address});
+        return self.openSession(raced.stream, address, swarm_key, remote_node_id, @min(self.handshake_timeout_ms, dial_handshake_ms));
+    }
+
+    /// A direct connection there already is, as a new reference, or null;
+    /// an error when nothing may be dialed any more.
+    fn reusable(self: *ConnectionManager, addresses: []const network.Address, remote_node_id: ?id.NodeID) !?network.Connection {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.stopping) return error.ManagerStopping;
+        return self.findConnectionKindLocked(addresses, remote_node_id, true);
+    }
+
+    /// Handshakes over `stream` (whose ownership it takes) and registers the
+    /// connection. Returns a reference the caller must deinit().
+    fn openSession(self: *ConnectionManager, stream: network.TcpStream, address: network.Address, swarm_key: []const u8, remote_node_id: ?id.NodeID, timeout_ms: u32) !network.Connection {
+        const conn = try tcp.handshake(self.allocator, stream, address, swarm_key, self.identity_key, timeout_ms, self.deviceAuthPtr(), &self.handshakes, &self.traffic);
+        errdefer conn.deinit();
+
+        // The Noise handshake authenticated the remote key; make sure
+        // it belongs to the node we meant to reach.
+        if (remote_node_id) |expected| {
+            if (!conn.getRemoteNodeID().eql(expected)) return error.PeerIdMismatch;
         }
 
-        switch (self.transport_type) {
-            .tcp => {
-                const conn = try tcp.connectTracked(self.allocator, address, swarm_key, self.identity_key, self.handshake_timeout_ms, self.deviceAuthPtr(), &self.handshakes, &self.traffic);
-                errdefer conn.deinit();
+        // Released after the lock: the last reference joins its reader.
+        const kept = try self.registerDialed(conn) orelse return conn;
+        conn.deinit();
+        return kept;
+    }
 
-                // The Noise handshake authenticated the remote key; make sure
-                // it belongs to the node we meant to reach.
-                if (remote_node_id) |expected| {
-                    if (!conn.getRemoteNodeID().eql(expected)) return error.PeerIdMismatch;
-                }
-
-                // One reference for the manager, one for the caller.
-                conn.retain();
-                self.addConnection(conn) catch |err| {
-                    conn.deinit();
-                    return err;
-                };
-                return conn;
-            },
-            .quic => {
-                return error.QuicNotImplemented;
-            },
+    /// Registers `conn`, which this device just opened, or returns the one
+    /// (a new reference) that another dial opened to the same device in the
+    /// meantime: a bootstrap peer that is also a known device. Only against
+    /// our own dials: when two devices dial each other, both would drop the
+    /// other's. The caller keeps its reference to `conn` in every case.
+    fn registerDialed(self: *ConnectionManager, conn: network.Connection) !?network.Connection {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.stopping) return error.ManagerStopping;
+        for (self.connections.items) |*mc| {
+            if (!mc.dialed or mc.conn.isClosed() or !mc.conn.getRemoteNodeID().eql(conn.getRemoteNodeID())) continue;
+            return useLocked(mc);
         }
+        try self.addConnectionLocked(conn, true);
+        conn.retain(); // the caller's; the manager has the one it came with
+        return null;
     }
 };
 
@@ -996,7 +1092,7 @@ test "manager: a device that failed every address is not dialed again until its 
     defer manager.deinit();
     const peer = id.NodeID{ .bytes = [_]u8{0x42} ** 32 };
     try std.testing.expect(!manager.dialBackedOff(peer));
-    manager.noteDialFailed(peer);
+    manager.noteDialFailed(peer, 0);
     try std.testing.expect(manager.dialBackedOff(peer));
     // Fails at once, without dialing (no address would answer anyway).
     try std.testing.expectError(error.PeerUnreachable, manager.connectToPeerMulti(&.{}, "", peer));
@@ -1004,4 +1100,28 @@ test "manager: a device that failed every address is not dialed again until its 
     manager.clearBackoffLocked(peer);
     manager.mutex.unlock();
     try std.testing.expect(!manager.dialBackedOff(peer));
+}
+
+test "joining another network is counted once, leaving one is not" {
+    var manager = ConnectionManager.initExplicit(std.testing.allocator, .tcp, noise.KeyPair.generate());
+    defer manager.deinit();
+    manager.networks = 5;
+    manager.lookAtNetworks(5);
+    try std.testing.expectEqual(@as(u32, 0), manager.network_changes.load(.acquire));
+    manager.lookAtNetworks(0); // on none: nobody to dial
+    try std.testing.expectEqual(@as(u32, 0), manager.network_changes.load(.acquire));
+    manager.lookAtNetworks(5); // back on the same one: its connections are gone
+    manager.lookAtNetworks(5);
+    try std.testing.expectEqual(@as(u32, 1), manager.network_changes.load(.acquire));
+}
+
+test "a dial cut short by a network change is not held against the device" {
+    var manager = ConnectionManager.initExplicit(std.testing.allocator, .tcp, noise.KeyPair.generate());
+    defer manager.deinit();
+    const peer = id.NodeID{ .bytes = .{1} ** 32 };
+    _ = manager.network_changes.fetchAdd(1, .acq_rel);
+    manager.noteDialFailed(peer, 0);
+    try std.testing.expect(!manager.dialBackedOff(peer));
+    manager.noteDialFailed(peer, 1);
+    try std.testing.expect(manager.dialBackedOff(peer));
 }

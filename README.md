@@ -190,6 +190,9 @@ zig build test
 
 # Run real nodes and fail on any memory leak (about a minute)
 zig build leak-check
+
+# Time discovery and reconnection in a swarm of 15 Docker nodes (Linux, under a minute)
+zig build swarm-sim
 ```
 
 ### Install from source (Linux)

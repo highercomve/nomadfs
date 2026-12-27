@@ -5,7 +5,9 @@ const kbucket = @import("kbucket.zig");
 const rpc = @import("rpc.zig");
 const network = @import("../transport/mod.zig");
 
-pub const Alpha = 3;
+/// Peers one lookup asks at once. A device that is off takes seconds to give
+/// up on; the others go on meanwhile.
+pub const Alpha = 8;
 
 /// State for an iterative lookup of a NodeID.
 /// Most peers one lookup asks (a few rounds of Alpha around the K closest).
@@ -22,7 +24,13 @@ pub const LookupState = struct {
     in_flight: std.AutoHashMapUnmanaged(id.NodeID, void),
     /// Set of Peer IDs that failed to respond.
     failed: std.AutoHashMapUnmanaged(id.NodeID, void),
+    /// What was looked for is found: nobody else is asked.
+    stopped: bool = false,
+    /// Out of memory: the lookup ended early, whoever started it is told.
+    failure: ?std.mem.Allocator.Error = null,
     mutex: sync.Mutex = .{},
+    /// Something takeNext waits for happened. Goes with `mutex`.
+    news: sync.Condition = .{},
 
     pub const LookupPeer = struct {
         info: kbucket.PeerInfo,
@@ -54,7 +62,7 @@ pub const LookupState = struct {
         self.failed.deinit(self.allocator);
     }
 
-    pub fn addPeer(self: *LookupState, info: kbucket.PeerInfo) !void {
+    pub fn addPeer(self: *LookupState, info: kbucket.PeerInfo) std.mem.Allocator.Error!void {
         std.debug.assert(self.best_peers.items.len < 1000);
 
         if (self.queried.contains(info.id) or self.failed.contains(info.id)) return;
@@ -85,39 +93,48 @@ pub const LookupState = struct {
         std.mem.sort(LookupPeer, self.best_peers.items, Context{ .target = self.target }, Context.lessThan);
     }
 
-    /// Selects up to Alpha peers that haven't been queried yet.
-    /// Note: This does NOT mark peers as in-flight. Callers must use markInFlight()
-    /// to atomically mark peers when they begin actual query processing.
-    pub fn nextPeersToQuery(self: *LookupState) ![]kbucket.PeerInfo {
+    /// The next peer to ask, marked in flight: the caller reports its reply
+    /// or failure. Waits while there is none but an answer under way may
+    /// still name some. Null: the lookup is over.
+    pub fn takeNext(self: *LookupState) ?kbucket.PeerInfo {
         self.mutex.lock();
         defer self.mutex.unlock();
-
-        var count: usize = 0;
-        var result: std.ArrayListUnmanaged(kbucket.PeerInfo) = .empty;
-        errdefer result.deinit(self.allocator);
-        if (self.askedLocked() >= max_queries) return result.toOwnedSlice(self.allocator);
-
-        for (self.best_peers.items) |*p| {
-            if (!p.queried and !self.in_flight.contains(p.info.id)) {
-                try result.append(self.allocator, p.info);
-                count += 1;
-                if (count >= Alpha) break;
+        while (true) {
+            if (self.enoughLocked()) return null;
+            for (self.best_peers.items) |p| {
+                if (p.queried or self.in_flight.contains(p.info.id)) continue;
+                self.in_flight.put(self.allocator, p.info.id, {}) catch |err| {
+                    self.failLocked(err);
+                    return null;
+                };
+                return p.info;
             }
+            if (self.in_flight.count() == 0) return null;
+            self.news.wait(&self.mutex);
         }
-        return result.toOwnedSlice(self.allocator);
     }
 
-    /// Mark a peer as in-flight atomically.
-    /// This should be called immediately after selecting peers and before sending queries.
-    pub fn markInFlight(self: *LookupState, peer_id: id.NodeID) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        _ = self.in_flight.put(self.allocator, peer_id, {}) catch {};
+    /// Caller holds `mutex`.
+    fn failLocked(self: *LookupState, err: std.mem.Allocator.Error) void {
+        self.failure = err;
+        self.stopped = true;
+        self.news.broadcast();
     }
 
-    pub fn reportReply(self: *LookupState, sender_id: id.NodeID, closer_peers: []const kbucket.PeerInfo) !void {
+    /// Ends the lookup: takeNext hands out no more peers.
+    pub fn stop(self: *LookupState) void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        self.stopped = true;
+        self.news.broadcast();
+    }
+
+    pub fn reportReply(self: *LookupState, sender_id: id.NodeID, closer_peers: []const kbucket.PeerInfo) std.mem.Allocator.Error!void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        defer self.news.broadcast();
+        // Who was asked can't be told any more.
+        errdefer |err| self.failLocked(err);
 
         _ = self.in_flight.remove(sender_id);
         try self.queried.put(self.allocator, sender_id, {});
@@ -143,9 +160,10 @@ pub const LookupState = struct {
     pub fn reportFailure(self: *LookupState, sender_id: id.NodeID) void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        defer self.news.broadcast();
 
         _ = self.in_flight.remove(sender_id);
-        self.failed.put(self.allocator, sender_id, {}) catch {};
+        self.failed.put(self.allocator, sender_id, {}) catch |err| self.failLocked(err);
 
         // Remove from best_peers
         for (self.best_peers.items, 0..) |p, i| {
@@ -161,34 +179,15 @@ pub const LookupState = struct {
         return self.queried.count() + self.failed.count() + self.in_flight.count();
     }
 
-    pub fn isFinished(self: *LookupState) bool {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
+    /// Whether nobody else needs asking: found, the K closest have all
+    /// replied, or max_queries were asked, so that a network that keeps
+    /// answering with new peers (churn, or a hostile one) can't keep a
+    /// lookup going forever. Caller holds `mutex`.
+    fn enoughLocked(self: *LookupState) bool {
         std.debug.assert(self.best_peers.items.len <= 1000);
-
-        // Finished if:
-        // 1. We have nothing in flight.
-        // AND
-        // 2. Either we have no more unqueried peers.
-        // 3. Or the K closest peers have all replied.
-
-        if (self.in_flight.count() > 0) return false;
-        // Bounded: a network that keeps answering with new peers (churn, or
-        // a hostile one) can't keep a lookup going forever.
-        if (self.askedLocked() >= max_queries) return true;
-
-        var queried_count: usize = 0;
-        var unqueried_found = false;
-        for (self.best_peers.items) |p| {
-            if (p.replied) {
-                queried_count += 1;
-            } else if (!p.queried) {
-                unqueried_found = true;
-            }
-            if (queried_count >= kbucket.K) return true;
-        }
-
-        return !unqueried_found;
+        if (self.stopped or self.askedLocked() >= max_queries) return true;
+        var replied: usize = 0;
+        for (self.best_peers.items) |p| replied += @intFromBool(p.replied);
+        return replied >= kbucket.K;
     }
 };

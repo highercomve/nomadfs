@@ -157,6 +157,51 @@ pub const Worker = struct {
     }
 };
 
+/// Runs `func(ctx, i)` for every `i` below `count`, up to `max_threads` at
+/// once (the calling thread is one of them), and returns when all are done.
+/// Threads that can't be started only make it slower.
+pub fn parallelFor(comptime max_threads: usize, count: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize) void) void {
+    comptime std.debug.assert(max_threads > 0);
+    const Shared = struct {
+        ctx: @TypeOf(ctx),
+        count: usize,
+        next: std.atomic.Value(usize) = .init(0),
+
+        fn work(self: *@This()) void {
+            while (true) {
+                const i = self.next.fetchAdd(1, .monotonic);
+                if (i >= self.count) return;
+                func(self.ctx, i);
+            }
+        }
+    };
+    var shared = Shared{ .ctx = ctx, .count = count };
+    var threads: [max_threads]std.Thread = undefined;
+    var started: usize = 0;
+    defer for (threads[0..started]) |t| t.join();
+    while (started + 1 < @min(count, max_threads)) : (started += 1) {
+        threads[started] = std.Thread.spawn(.{}, Shared.work, .{&shared}) catch break;
+    }
+    shared.work();
+}
+
+test "parallelFor runs every index once, several at a time" {
+    const Ctx = struct {
+        hits: [40]std.atomic.Value(u32) = @splat(.init(0)),
+        fn run(self: *@This(), i: usize) void {
+            _ = self.hits[i].fetchAdd(1, .monotonic);
+            sleep(20 * std.time.ns_per_ms);
+        }
+    };
+    var ctx: Ctx = .{};
+    const before = monotonicMillis();
+    parallelFor(8, ctx.hits.len, &ctx, Ctx.run);
+    // One after another it takes 800 ms.
+    try std.testing.expect(monotonicMillis() - before < 600);
+    for (&ctx.hits) |*h| try std.testing.expectEqual(@as(u32, 1), h.load(.monotonic));
+    parallelFor(8, 0, &ctx, Ctx.run);
+}
+
 /// Unix time in seconds; 0 for a clock set before 1970 (never panics).
 pub fn nowSeconds() u64 {
     return std.math.cast(u64, timestamp()) orelse 0;

@@ -197,8 +197,11 @@ async function boot() {
   if (view !== "downloads") loadDownloads(); // the running count on its tab
   await nodeState();
   loadMount();
-  const storage = await storageSetup();
+  // Counts the phone's photo folders, which can take seconds: the node
+  // doesn't wait for it, but on the first run.
+  const storageReady = storageSetup().catch(() => {});
   const info = await loadJoinInfo();
+  const storage = info?.nickname === "gui" ? await storageReady : null;
   // First run on a phone: name the device after its model.
   if (info && info.nickname === "gui" && storage && storage.model) {
     try {

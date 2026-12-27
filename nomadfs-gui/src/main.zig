@@ -557,9 +557,10 @@ pub const Commands = struct {
         return commands.shareRemove(gpa, args);
     }
 
-    /// `invoke("discovery_status")`: the local node's periodic peer lookup.
-    pub fn discovery_status() ?nomadfs.Node.DiscoveryStatus {
-        return commands.discoveryStatus();
+    /// `invoke("discovery_status")`: the local node's periodic peer lookup
+    /// and the paired devices' state.
+    pub fn discovery_status(gpa: std.mem.Allocator) !?commands.Discovery {
+        return commands.discoveryStatus(gpa);
     }
 
     /// `invoke("remote_devices")`: reachable devices and their shares.

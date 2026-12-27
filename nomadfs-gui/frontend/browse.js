@@ -6,7 +6,7 @@ import { fileType, iconFor } from "./file-types.js";
 import { row } from "./overlays.js";
 import { FileTable } from "./file-table.js";
 import { syncBack, registerUp } from "./back.js";
-import { isRunning, devices, setDevices, devicesTicket, onDevicesChange, onNodeChange, deviceTitle, deviceBadge } from "./state.js";
+import { isRunning, devices, setDevices, devicesTicket, onDevicesChange, onNodeChange, connectedKey, deviceTitle, deviceBadge } from "./state.js";
 import { openDeviceMap, closeDeviceMap, updateDeviceMap } from "./device-map.js";
 import { fileMenu } from "./file-actions.js";
 import { downloadFile, downloadFolder } from "./downloads.js";
@@ -35,8 +35,23 @@ export function syncDevicesView() {
   $("remote-scroll").hidden = map;
   $("remote-empty").hidden = map || !emptyText;
   $("devices-map").hidden = !map;
-  if (map && document.body.dataset.view === "browse") openDeviceMap(openDevice);
+  if (map && document.body.dataset.view === "browse") openDeviceMap(openDevice, pollDevices);
   else closeDeviceMap();
+}
+
+// One request at a time; asked again meanwhile, it runs once more after.
+let polling = false;
+let pollAgain = false;
+async function pollDevices() {
+  if (!isRunning() || document.hidden) return;
+  if (polling) { pollAgain = true; return; }
+  polling = true;
+  do {
+    pollAgain = false;
+    const ticket = devicesTicket();
+    try { setDevices(await invoke("remote_devices", null), ticket); } catch {}
+  } while (pollAgain && isRunning());
+  polling = false;
 }
 
 function renderCrumbs() {
@@ -57,16 +72,39 @@ function setEmpty(text) {
   el.textContent = emptyText;
 }
 
+/** Draws rows for the devices into a box, but only when `key`, all that they
+ *  show, is new or something else was drawn there. Replies differ each time in
+ *  what no row shows (when a share was last scanned), and a redraw starts the
+ *  rows' animations over: together, a page that never stops painting.
+ *  `draw(arrived)` returns the rows; `arrived(peer)`: not in the last ones. */
+function rowDrawer() {
+  let lastKey = null;
+  let first = null;
+  let peers = new Set();
+  return (box, key, draw) => {
+    if (key === lastKey && box.children[0] === first) return;
+    const rows = draw((peer) => !peers.has(peer));
+    box.replaceChildren(...rows);
+    lastKey = key;
+    first = rows[0];
+    peers = new Set(devices().map((d) => d.peer));
+  };
+}
+const drawNavRows = rowDrawer();
+const drawListRows = rowDrawer();
+/** The device as the last reply had it: a row may be older. */
+const latest = (d) => devices().find((x) => x.peer === d.peer) ?? d;
+
 /** Reachable devices in the drawer, like a file manager's locations. */
 function renderNavDevices() {
   const box = $("nav-devices");
   if (!box) return;
-  box.replaceChildren();
-  const current = path.length ? path[0].device.peer : null;
-  for (const d of devices()) {
+  const current = document.body.dataset.view === "browse" && path.length ? path[0].device.peer : null;
+  const key = JSON.stringify([current, devices().map((d) => [d.peer, deviceTitle(d)])]);
+  drawNavRows(box, key, (arrived) => devices().map((d) => {
     const b = document.createElement("button");
-    b.className = "nav-item";
-    if (document.body.dataset.view === "browse" && d.peer === current) b.classList.add("active");
+    b.className = arrived(d.peer) ? "nav-item arrived" : "nav-item";
+    if (d.peer === current) b.classList.add("active");
     b.appendChild(svg(ICONS.device));
     const label = document.createElement("span");
     label.textContent = deviceTitle(d);
@@ -75,12 +113,12 @@ function renderNavDevices() {
     dot.className = "dot";
     b.appendChild(dot);
     b.addEventListener("click", () => {
-      path = [{ name: label.textContent, device: d }];
+      path = [{ name: label.textContent, device: latest(d) }];
       ctx.setView("browse");
       showLocation();
     });
-    box.appendChild(b);
-  }
+    return b;
+  }));
 }
 
 // Each navigation in Browse gets a number; a response for an older one
@@ -138,34 +176,30 @@ async function showDevices() {
  *  the cache changes while the list is what Browse shows. */
 function drawDeviceList() {
   const list = $("remote-list");
-  list.replaceChildren();
-  if (!isRunning()) {
-    setEmpty("Start the node, then add your other devices under Connect devices.");
-    return;
-  }
-  if (!devices().length) {
-    setEmpty("No devices reachable yet. Add one under Connect devices.");
+  if (!isRunning() || !devices().length) {
+    drawListRows(list, "", () => []);
+    setEmpty(isRunning() ? "No devices reachable yet. Add one under Connect devices."
+      : "Start the node, then add your other devices under Connect devices.");
     return;
   }
   setEmpty("");
-  for (const d of devices()) {
+  const rows = devices().map((d) => {
     const total = d.shares.reduce((s, x) => s + x.size, 0);
-    const title = deviceTitle(d);
-    const badge = deviceBadge(d);
     const fpShort = d.fingerprint ? d.fingerprint.slice(0, 9) : (d.peer ? d.peer.slice(0, 8) : "");
     const sharesText = d.shares.length
       ? `${d.shares.length} shared folder${d.shares.length === 1 ? "" : "s"} · ${formatSize(total)}`
       : "Shares nothing yet";
     const qualifier = (!d.trusted && d.nickname) ? ` · claims to be "${d.nickname}"` : "";
-    list.appendChild(row({
-      icon: "device",
-      iconClass: "device",
-      headline: title,
-      meta: `${badge} · ${fpShort}${qualifier} · ${sharesText}`,
-      onClick: () => openDevice(d),
-      actions: [{ icon: "info", label: `About ${title}`, run: () => openDeviceInfo(title, d.peer) }],
-    }));
-  }
+    return { d, title: deviceTitle(d), meta: `${deviceBadge(d)} · ${fpShort}${qualifier} · ${sharesText}` };
+  });
+  drawListRows(list, JSON.stringify(rows.map((r) => [r.d.peer, r.title, r.meta])), (arrived) => rows.map(({ d, title, meta }) => row({
+    icon: "device",
+    iconClass: arrived(d.peer) ? "device arrived" : "device",
+    headline: title,
+    meta,
+    onClick: () => openDevice(latest(d)),
+    actions: [{ icon: "info", label: `About ${title}`, run: () => openDeviceInfo(title, d.peer) }],
+  })));
 }
 
 // What the open location lists: { device, shares } (shares: a device's top
@@ -372,13 +406,24 @@ export function installBrowse({ setView, nodeState }) {
   });
   // Devices come and go (a phone wakes, a laptop rejoins): keep the drawer's
   // list current, and the Browse list when it shows the devices.
-  let checking = false;
+  setInterval(() => { if (!polling) pollDevices(); }, 10000);
+  // That asks every device. Which ones are connected, this one knows: a
+  // change there is worth asking at once (the open map looks by itself).
+  let connected = "";
+  onNodeChange(() => { connected = ""; });
+  let looking = false;
   setInterval(async () => {
-    if (checking || !isRunning() || document.hidden) return;
-    const ticket = devicesTicket();
-    checking = true;
-    try { setDevices(await invoke("remote_devices", null), ticket); } catch {} finally { checking = false; }
-  }, 10000);
+    if (looking || !isRunning() || document.hidden || !$("devices-map").hidden) return;
+    looking = true;
+    try {
+      const status = await invoke("discovery_status", null);
+      const now = connectedKey(status);
+      if (now !== connected) {
+        connected = now;
+        pollDevices();
+      }
+    } catch {} finally { looking = false; }
+  }, 2000);
 }
 
 export { renderNavDevices, showDevices, showLocation };

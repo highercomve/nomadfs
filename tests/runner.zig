@@ -3,6 +3,7 @@ test {
     _ = @import("network/security_test.zig");
     _ = @import("network/noise_v2_test.zig");
     _ = @import("network/manager_test.zig");
+    _ = @import("network/dial_race_test.zig");
     _ = @import("network/mdns_test.zig");
     _ = @import("network/upnp_test.zig");
     _ = @import("network/yamux_test.zig");

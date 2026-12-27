@@ -8,7 +8,7 @@ table, to fill its own buckets, and to find values and provider records.
 
 1.  **Start local**: take the K = 20 peers closest to the target from the
     routing table (`getClosestPeers`).
-2.  **Query in parallel**: send `FIND_NODE` to up to **α = 3** of the closest
+2.  **Query in parallel**: send `FIND_NODE` to up to **α = 8** of the closest
     peers not yet queried (`lookup.Alpha`).
 3.  **Refine**: each reply lists the peers *it* knows closest to the target;
     add them to the candidate list.
@@ -18,11 +18,11 @@ table, to fill its own buckets, and to find values and provider records.
 ```mermaid
 sequenceDiagram
     participant A as Node A
-    participant P as 3 closest known peers
+    participant P as 8 closest known peers
     participant Q as closer peers they name
-    A->>P: FIND_NODE(target) ×3 (one thread each)
+    A->>P: FIND_NODE(target) ×8 (one thread each)
     P-->>A: FIND_NODE_RESPONSE (≤ 20 peers each)
-    A->>Q: FIND_NODE(target) to the next 3 unqueried
+    A->>Q: FIND_NODE(target) to the next unqueried, as each answer comes in
     Q-->>A: closer still...
     Note over A: stop when no unqueried candidate is left,<br/>or the closest 20 have all replied
 ```
@@ -42,40 +42,28 @@ pub const LookupState = struct {
 
 *   `addPeer(info)`: ignores IDs already queried, failed, or listed; appends
     and re-sorts.
-*   `nextPeersToQuery()`: up to `Alpha` peers that are neither queried nor in
-    flight. The caller marks them with `markInFlight`.
+*   `takeNext()`: the closest peer neither queried nor in flight, now marked
+    in flight. With none left it waits while an answer under way may still name
+    some, then returns null: the lookup is over.
+*   `stop()`: ends the lookup early (`lookupValue` found the value).
 *   `reportReply(sender, closer)`: marks the sender queried and replied, adds
     the closer peers, and trims `best_peers` to K.
 *   `reportFailure(sender)`: moves the sender to `failed` and removes it from
     `best_peers`. A failed peer is never added back in this lookup, even if
     another peer names it.
 
-```zig
-pub fn isFinished(self: *LookupState) bool {
-    if (self.in_flight.count() > 0) return false;
-    var queried_count: usize = 0;
-    var unqueried_found = false;
-    for (self.best_peers.items) |p| {
-        if (p.replied) {
-            queried_count += 1;
-        } else if (!p.queried) {
-            unqueried_found = true;
-        }
-        if (queried_count >= kbucket.K) return true; // closest K all replied
-    }
-    return !unqueried_found; // nothing left to ask
-}
-```
+A lookup also ends once the closest K have all replied, or after `max_queries`
+peers, so a network that keeps naming new peers can't keep it going.
 
 ## 3. The Driver (`discovery.Node.lookup`)
 
-`Node.lookup(target)` loops while `!isFinished()`:
+`Node.lookup(target)` hands the state to `runLookup`:
 
-1.  `nextPeersToQuery()`. If it's empty but queries are in flight, sleep
-    10 ms and retry; if nothing is in flight, stop.
-2.  `runLookupRound` starts one thread per peer (at most 3), running
-    `lookupNodeWorker`, and **joins them all** before the next round. Our own
-    ID is never queried.
+1.  `Alpha` workers run at once (`sync.parallelFor`), all joined before it
+    returns.
+2.  Each takes a peer (`takeNext`), asks it, and goes straight on to the next.
+    There are no rounds: a device that is off costs one worker its timeout and
+    holds up nobody else. Our own ID is never queried.
 3.  `lookupNodeWorker` calls `sendFindNode(addresses, target, peer_id, &via)`.
     It dials with the expected node ID, so a different key at that address
     fails the call. `via` is set to the address the connection really used (it

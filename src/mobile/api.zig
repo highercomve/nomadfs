@@ -691,6 +691,94 @@ fn cleanupFiles(io: std.Io, paths: []const []const u8) void {
     for (paths) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
 }
 
+test "a node back up reaches a known device fast, past dead ones and a dead bootstrap peer" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dirs = [_][]const u8{ "test_redial_a", "test_redial_b" };
+    for (dirs) |d| std.Io.Dir.cwd().deleteTree(io, d) catch {};
+    defer for (dirs) |d| std.Io.Dir.cwd().deleteTree(io, d) catch {};
+    for (dirs) |d| try std.Io.Dir.cwd().createDirPath(io, d);
+    const cfg_paths = [_][]const u8{ "test_redial_a.conf", "test_redial_b.conf" };
+    defer cleanupFiles(io, &cfg_paths);
+    try writeConfig(cfg_paths[0], "a", 13210, "test_redial_a/data", "test_redial_a");
+    try writeConfig(cfg_paths[1], "b", 13211, "test_redial_b/data", "test_redial_b");
+
+    const node_a = nomadfs_node_new("test_redial_a.conf".ptr) orelse return error.TestUnexpectedResult;
+    defer nomadfs_node_free(node_a);
+    try testing.expectEqual(nomadfs_ok, nomadfs_node_run(node_a));
+    const node_b = nomadfs_node_new("test_redial_b.conf".ptr) orelse return error.TestUnexpectedResult;
+    defer nomadfs_node_free(node_b);
+    try testing.expectEqual(nomadfs_ok, nomadfs_node_run(node_b));
+
+    // What b remembers: six devices gone for good, each with two addresses
+    // that never answer, and a, seen longest ago.
+    const a_id = node_a.node.connection_manager.node_id;
+    const known = &node_b.node.reconnect.known_peers;
+    for (0..7) |i| {
+        var peer: @TypeOf(known.entries.items[0]) = .{ .id = .{ .bytes = [_]u8{@intCast(i + 1)} ** 32 }, .last_seen = @intCast(100 - i), .count = 2 };
+        for (peer.addrs[0..2], 0..) |*addr, j| addr.* = nomadfs.net.compat.Address.initIp4(.{ 10, 255, @intCast(i), @intCast(j + 1) }, 9);
+        if (i == 6) peer.id = a_id;
+        if (i == 6) peer.addrs[1] = nomadfs.net.compat.Address.initIp4(.{ 127, 0, 0, 1 }, 13210);
+        try known.entries.append(known.allocator, peer);
+    }
+    // Paired with a and with the first dead one: those two are listed.
+    const trust = node_b.node.trust_store;
+    const identity = @import("../device/identity.zig").Identity;
+    _ = try trust.upsert((try identity.fromSeed([_]u8{0x11} ** 32)).publicKey(), node_a.node.connection_manager.identity_key.public_key, "A", 1);
+
+    const started = nomadfs.sync.monotonicMillis();
+    // Port 1 refuses: a bootstrap peer that is down.
+    try testing.expectEqual(nomadfs_ok, nomadfs_node_bootstrap(node_b, "tcp://127.0.0.1:1".ptr));
+    while (!node_b.node.connection_manager.isConnected(a_id)) {
+        // One dead device after another took 6 s each, after 4 s of retries.
+        if (nomadfs.sync.monotonicMillis() - started > 2000) return error.TestTimeout;
+        nomadfs.sync.sleep(10 * std.time.ns_per_ms);
+    }
+    const list = try node_b.node.knownDevices(testing.allocator);
+    defer testing.allocator.free(list);
+    try testing.expectEqual(@as(usize, 1), list.len); // the dead ones have no name to show
+    try testing.expectEqualStrings("A", list[0].member.labelSlice());
+    try testing.expectEqual(.connected, list[0].state);
+}
+
+test "a new network retries a bootstrap peer that never answered" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dirs = [_][]const u8{ "test_newnet_a", "test_newnet_b" };
+    for (dirs) |d| std.Io.Dir.cwd().deleteTree(io, d) catch {};
+    defer for (dirs) |d| std.Io.Dir.cwd().deleteTree(io, d) catch {};
+    for (dirs) |d| try std.Io.Dir.cwd().createDirPath(io, d);
+    const cfg_paths = [_][]const u8{ "test_newnet_a.conf", "test_newnet_b.conf" };
+    defer cleanupFiles(io, &cfg_paths);
+    try writeConfig(cfg_paths[0], "a", 13220, "test_newnet_a/data", "test_newnet_a");
+    try writeConfig(cfg_paths[1], "b", 13221, "test_newnet_b/data", "test_newnet_b");
+    const node_b = nomadfs_node_new("test_newnet_b.conf".ptr) orelse return error.TestUnexpectedResult;
+    defer nomadfs_node_free(node_b);
+    try testing.expectEqual(nomadfs_ok, nomadfs_node_run(node_b));
+    try testing.expectEqual(nomadfs_ok, nomadfs_node_bootstrap(node_b, "tcp://127.0.0.1:13220".ptr));
+    const manager = node_b.node.connection_manager;
+    const Rounds = struct {
+        fn done(node: *NodeHandle) u32 {
+            return node.node.discoveryStatus().completed_rounds;
+        }
+    };
+    // Past the rounds that try it anyway: each new network starts one.
+    var waited: usize = 0;
+    while (Rounds.done(node_b) < 6) : (waited += 1) {
+        if (waited > 1500) return error.TestTimeout;
+        const before = Rounds.done(node_b);
+        if (before > 0) _ = manager.network_changes.fetchAdd(1, .acq_rel);
+        for (0..50) |_| if (Rounds.done(node_b) == before) nomadfs.sync.sleep(10 * std.time.ns_per_ms);
+    }
+    const node_a = nomadfs_node_new("test_newnet_a.conf".ptr) orelse return error.TestUnexpectedResult;
+    defer nomadfs_node_free(node_a);
+    try testing.expectEqual(nomadfs_ok, nomadfs_node_run(node_a));
+    _ = manager.network_changes.fetchAdd(1, .acq_rel);
+    const started = nomadfs.sync.monotonicMillis();
+    while (!manager.isConnected(node_a.node.connection_manager.node_id)) {
+        if (nomadfs.sync.monotonicMillis() - started > 3000) return error.TestTimeout;
+        nomadfs.sync.sleep(10 * std.time.ns_per_ms);
+    }
+}
+
 test "mobile: two nodes put and retrieve a file through the C ABI" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const dirs = [_][]const u8{ "test_mobile_a", "test_mobile_b" };

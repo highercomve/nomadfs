@@ -48,7 +48,8 @@ graph LR
 ```
 
 *   **Bootstrap** (`Node.bootstrap` in `src/node.zig`): connects to each
-    `bootstrap_peers` entry (up to 5 attempts, 1 s apart), sends `PING` and
+    `bootstrap_peers` entry (one attempt while the known devices are dialed,
+    then up to 4 more, 1 s apart), sends `PING` and
     `DIAL_BACK` ([Chapter 1.6](../transport/nat.md)).
 *   **LAN** (`discovery.Node.onDiscovery`): an announced, unknown node ID is
     dialed and pinged ([Chapter 1.5](../transport/mdns.md)).
@@ -66,7 +67,7 @@ swarm manifest, provider records, revocations and key rotation. See
 ## 5. Iterative Lookup
 
 To find a node, `Node.lookup(target)` asks the closest known peers for peers
-closer still, with up to **α = 3** queries in flight, until nobody closer
+closer still, with up to **α = 8** queries in flight, until nobody closer
 turns up. See [Chapter 2.3](./lookup.md). In practice NomadFS looks up a
 device's node ID when it isn't in the routing table
 (`BlockManager.findPeer`, `src/cluster/block_manager.zig`).

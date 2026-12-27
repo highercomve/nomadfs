@@ -636,11 +636,43 @@ pub const RemoteDevice = struct {
     mount_name: []const u8, // exactly what the mount shows (device_names.assign)
 };
 
-pub fn discoveryStatus() ?nomadfs.Node.DiscoveryStatus {
-    g_mutex.lock();
-    defer g_mutex.unlock();
-    const node = runningNode() orelse return null;
-    return node.discoveryStatus();
+/// A paired device met before (Node.KnownDevice), for the page.
+pub const KnownDevice = struct {
+    peer: []const u8, // transport id hex, as RemoteDevice's
+    label: []const u8,
+    state: nomadfs.Node.KnownDevice.State,
+    last_seen: i64,
+};
+pub const Discovery = struct {
+    phase: nomadfs.Node.DiscoveryPhase,
+    completed_rounds: u32,
+    last_finished_at: u64,
+    last_failed: bool,
+    known: []KnownDevice,
+};
+
+/// `invoke("discovery_status")`: what the search for devices is doing and
+/// the paired devices with their state now; null without a running node.
+pub fn discoveryStatus(gpa: std.mem.Allocator) !?Discovery {
+    const handle = mediaAcquire() orelse return null;
+    defer mediaRelease();
+    const status = handle.node.discoveryStatus();
+    const list = try handle.node.knownDevices(gpa);
+    // `gpa` is the request's arena (Oriel).
+    const known = try gpa.alloc(KnownDevice, list.len);
+    for (list, known) |*d, *o| o.* = .{
+        .peer = try hexAlloc(gpa, &d.peer.bytes),
+        .label = try gpa.dupe(u8, d.member.labelSlice()),
+        .state = d.state,
+        .last_seen = d.last_seen,
+    };
+    return .{
+        .phase = status.phase,
+        .completed_rounds = status.completed_rounds,
+        .last_finished_at = status.last_finished_at,
+        .last_failed = status.last_failed,
+        .known = known,
+    };
 }
 
 /// `invoke("remote_devices")`: every reachable device and what it shares.

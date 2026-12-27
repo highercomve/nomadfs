@@ -92,3 +92,43 @@ test("a node restart while the map is closed clears its log", async () => {
   await tick();
   closeDeviceMap();
 });
+
+test("paired devices show at once with their state, and a new connection refreshes the list", async () => {
+  setRunning(true, 3);
+  let refreshes = 0;
+  openDeviceMap(() => {}, () => refreshes++);
+  const reply = (state) => ({ ...status("reconnecting"), known: [
+    { peer: "p1", label: "Laptop", state, last_seen: 0 },
+    { peer: "p2", label: "Phone", state: "offline", last_seen: Date.now() / 1000 - 7200 },
+  ] });
+  calls.shift().resolve(reply("checking"));
+  await tick();
+  const nodes = () => $("device-map-peers").children;
+  assert.equal($("device-map-empty").hidden, true);
+  assert.match(nodes()[0].textContent, /Laptop.*Checking/);
+  assert.match(nodes()[1].textContent, /Phone.*Offline.*2 h ago/);
+  assert.equal(nodes()[0].children[0].disabled, true);
+  assert.equal(refreshes, 0);
+  closeDeviceMap();
+
+  openDeviceMap(() => {}, () => refreshes++);
+  calls.shift().resolve(reply("connected"));
+  await tick();
+  assert.equal(refreshes, 1);
+  assert.match(nodes()[0].textContent, /Laptop.*Connected/);
+  setDevices([laptop], devicesTicket());
+  updateDeviceMap();
+  assert.equal(nodes().length, 2, "a reachable device is shown once");
+  assert.match(nodes()[0].textContent, /Laptop.*Paired/);
+  assert.ok(!nodes()[0].children[0].disabled);
+  closeDeviceMap();
+
+  // It went away: not to be opened, though the slower list still has it.
+  openDeviceMap(() => {});
+  calls.shift().resolve(reply("offline"));
+  await tick();
+  assert.equal(nodes().length, 2);
+  assert.match(nodes()[0].textContent, /Laptop.*Offline/);
+  assert.equal(nodes()[0].children[0].disabled, true);
+  closeDeviceMap();
+});

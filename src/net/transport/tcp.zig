@@ -71,6 +71,10 @@ const TcpConnectionImpl = struct {
         const self: *TcpConnectionImpl = @ptrCast(@alignCast(ctx));
         const now = @import("../../sync.zig").monotonicMillis();
         self.yamux.reapClosed(now);
+        if (self.tcp_stream.net_stream.isStranded()) {
+            std.debug.print("connection to {x}: this device left that network, closing\n", .{getRemoteNodeID(ctx).bytes[0..4]});
+            return close(ctx);
+        }
         // Silent past the keepalive: closed, so the manager counts it as
         // lost and the node reconnects at once.
         if (!self.yamux.keepAlive(now)) {
@@ -168,6 +172,15 @@ pub const Handshakes = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         self.stopping = false;
+    }
+
+    /// Fails the handshakes from an address this device no longer has.
+    pub fn abortStranded(self: *Handshakes) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.sockets) |socket| if (socket) |stream| {
+            if (stream.isStranded()) stream.shutdown();
+        };
     }
 
     pub fn stop(self: *Handshakes) void {
@@ -370,6 +383,8 @@ fn handleIncomingConnection(
 
 /// Bound on a TCP connect; the Noise handshake keeps its own, longer one.
 pub const connect_timeout_ms: u32 = 3000;
+/// Head start each of a device's addresses gets over the next (RFC 8305).
+pub const connect_stagger_ms: u32 = 250;
 /// How long one write on an established connection may wait for room.
 pub const established_send_timeout_ms: u32 = 15_000;
 
@@ -381,11 +396,23 @@ pub fn connect(
     handshake_timeout_ms: u32,
     device_auth_opt: ?*const device_auth.Authenticator,
 ) !network.Connection {
-    return connectTracked(allocator, address, swarm_key, static_key, handshake_timeout_ms, device_auth_opt, null, null);
+    const raced = try race(&.{address});
+    return handshake(allocator, raced.stream, address, swarm_key, static_key, handshake_timeout_ms, device_auth_opt, null, null);
 }
 
-pub fn connectTracked(
+/// A TCP connection to whichever of a device's addresses answers first
+/// (LAN, Tailscale, ...; best first). Away from home the LAN one can hang
+/// until the timeout, so the connect gets a short bound of its own. Pass
+/// the stream to `handshake`.
+pub fn race(addresses: []const network.Address) !network.compat.Raced {
+    return network.compat.tcpConnectToAny(addresses, connect_timeout_ms, connect_stagger_ms);
+}
+
+/// Opens the authenticated connection over `stream` (to `address`), which
+/// it takes ownership of, on failure too.
+pub fn handshake(
     allocator: std.mem.Allocator,
+    stream: network.TcpStream,
     address: network.Address,
     swarm_key: []const u8,
     static_key: noise.KeyPair,
@@ -394,10 +421,6 @@ pub fn connectTracked(
     handshakes: ?*Handshakes,
     traffic: ?*TrafficCounters,
 ) !network.Connection {
-    // A device has several addresses (LAN, Tailscale, ...) and the caller
-    // tries them in turn: away from home the LAN one can hang until the
-    // timeout, so the TCP connect gets a short bound of its own.
-    const stream = try network.compat.tcpConnectToAddressTimeout(address, @min(handshake_timeout_ms, connect_timeout_ms));
     const slot = if (handshakes) |h| h.add(stream) orelse {
         stream.close();
         return error.TooManyHandshakes;
