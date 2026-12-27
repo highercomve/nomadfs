@@ -418,12 +418,11 @@ pub const Node = struct {
         }
         // Frames of films, for their thumbnails: ffmpeg reads a film from
         // the local API, so only with both does this device take them, and
-        // say so to the others (they ask it first for a film's). Looking
-        // for ffmpeg runs it once: a moment, here at the start.
+        // say so to the others (they ask it first for a film's): once the
+        // cache thread found out, as looking for ffmpeg runs it.
         if (thumbs) |t| if (api) |server| {
             codec.video.configure(cfg.storage.ffmpeg_path);
             t.setVideoInput(server.videoInput());
-            discovery_node.setRole(net.discovery.rpc.Roles.video_thumbs, t.canTakeFrames());
         };
 
         return Node{
@@ -1310,27 +1309,46 @@ pub const Node = struct {
     /// Blocks this recent at the start of the round are spared.
     const gc_min_age_s: i64 = 10 * 60;
 
+    /// A collection opens every block here (hours of disk work in a day on a
+    /// backup device, if let). Without a file deleted or replaced, one now
+    /// and then is for what else is left over: folders of shares that
+    /// changed, blocks too young the last time.
+    const gc_anyway_ms: i64 = 6 * 60 * 60 * 1000;
+    /// The pause after one is this many times what it took.
+    const gc_rest: i64 = 20;
+
+    /// How long until the next look, after a collection that took `took_ms`.
+    fn gcPause(result: ?CollectionResult, took_ms: i64) i64 {
+        const base: i64 = if (result) |r| switch (r) {
+            .busy, .skipped, .not_ready => gc_busy_retry_ms,
+            .ran, .ran_retry_soon => gc_interval_ms,
+        } else gc_interval_ms;
+        return @min(@max(base, took_ms *| gc_rest), gc_anyway_ms);
+    }
+
     /// The store's thread: sorts old blocks once, then collects the blocks
     /// of deleted files from time to time, until the node stops.
     fn runCacheThread(self: *Node) void {
+        if (self.thumbs) |t| self.discovery_node.setRole(net.discovery.rpc.Roles.video_thumbs, t.canTakeFrames());
         self.runCacheSort();
         var next = sync.monotonicMillis() + gc_first_ms;
-        // A round walks every file held: only after a change (or an hour,
-        // for blocks that were too young the last time).
-        var last_gen: ?u64 = null;
+        // `releasedCount` as of the last whole collection.
+        var collected: ?u64 = null;
         var last_run: i64 = 0;
         var busy_rounds: usize = 0;
         while (self.cache_running.load(.acquire)) {
             const now = sync.monotonicMillis();
             if (now >= next) {
                 next = now + gc_interval_ms;
-                const gen = if (self.swarm) |f| f.changeGeneration() else 0;
-                if (last_gen == null or last_gen.? != gen or now - last_run >= 60 * 60 * 1000) {
+                const released = if (self.swarm) |f| f.releasedCount() else 0;
+                if (collected == null or collected.? != released or now - last_run >= gc_anyway_ms) {
                     const result: ?CollectionResult = self.collectGarbage() catch |err| blk: {
                         if (err != error.Stopped and err != error.CorruptBlock)
                             std.debug.print("store: collecting deleted files' blocks failed: {any}\n", .{err});
                         break :blk null;
                     };
+                    const done = sync.monotonicMillis();
+                    next = done + gcPause(result, done - now);
                     // Put off (a write open, or the folder or shares changed
                     // during the mark) round after round: say so once.
                     if (result == .busy or result == .skipped) {
@@ -1344,20 +1362,14 @@ pub const Node = struct {
                             std.debug.print("store: collection runs again\n", .{});
                         busy_rounds = 0;
                     }
-                    if (result) |completed| {
-                        switch (completed) {
-                            .ran => {
-                                last_gen = gen;
-                                last_run = now;
-                            },
-                            .busy => next = now + gc_busy_retry_ms,
-                            .skipped, .not_ready => {
-                                last_gen = null;
-                                next = now + gc_busy_retry_ms;
-                            },
-                            .ran_retry_soon => {},
-                        }
-                    }
+                    if (result) |completed| switch (completed) {
+                        .ran => {
+                            collected = released;
+                            last_run = now;
+                        },
+                        // Something is still to go: again at the next look.
+                        .ran_retry_soon, .busy, .skipped, .not_ready => collected = null,
+                    };
                 }
             }
             sync.sleep(500 * std.time.ns_per_ms);
@@ -1684,6 +1696,18 @@ test "Node.collectGarbage skips open writes and retries recently deleted roots" 
     try testing.expectEqual(.ran, try node.collectGarbage());
     try testing.expect(!store.has(&deleted));
     try testing.expect(store.has(&live));
+}
+
+test "a collection rests in proportion to what it took" {
+    const min = 60 * 1000;
+    // Quick: as often as ever.
+    try std.testing.expectEqual(Node.gc_interval_ms, Node.gcPause(.ran, 200));
+    try std.testing.expectEqual(Node.gc_busy_retry_ms, Node.gcPause(.busy, 0));
+    try std.testing.expectEqual(Node.gc_busy_retry_ms, Node.gcPause(.not_ready, 10));
+    // A backup device's: minutes of disk work, also when it was for nothing.
+    try std.testing.expectEqual(@as(i64, 200 * min), Node.gcPause(.ran, 10 * min));
+    try std.testing.expectEqual(@as(i64, 200 * min), Node.gcPause(.skipped, 10 * min));
+    try std.testing.expectEqual(Node.gc_anyway_ms, Node.gcPause(null, 10_000 * min));
 }
 
 test "Node.collectGarbage keeps the folders that rescans did not store again" {

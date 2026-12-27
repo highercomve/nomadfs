@@ -298,6 +298,14 @@ pub const SwarmFolder = struct {
         return self.generation.load(.acquire);
     }
 
+    /// How many live files were deleted or replaced since this device
+    /// started, here or on others: a collection has work when it moved.
+    pub fn releasedCount(self: *SwarmFolder) u64 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.manifest.released;
+    }
+
     /// Caller holds `mutex`. Local edits are refused while the folder waits
     /// for its first pull (see `awaiting_pull`).
     fn editAllowedLocked(self: *SwarmFolder) !void {

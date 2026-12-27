@@ -789,6 +789,17 @@ pub const SwarmItem = struct {
 pub const SwarmListing = struct { items: []SwarmItem, entries: usize, peers_synced: u32, peers_failed: u32, last_sync: u64 };
 pub const SwarmDirArgs = struct { dir: []const u8 };
 
+/// The swarm folder, its node held until mediaRelease (which the caller
+/// owes on success): for what reads or writes the disk or asks other
+/// devices, so that every other command goes on meanwhile.
+fn swarmAcquire() !*fs.SwarmFolder {
+    const handle = mediaAcquire() orelse return error.NotRunning;
+    return handle.node.swarm orelse {
+        mediaRelease();
+        return error.StorageDisabled;
+    };
+}
+
 /// Caller holds g_mutex.
 fn swarmFolder() !*fs.SwarmFolder {
     const handle = g_node orelse return error.NotRunning;
@@ -797,9 +808,8 @@ fn swarmFolder() !*fs.SwarmFolder {
 
 /// `swarm_list { dir }`: a folder of the swarm folder ("" = top).
 pub fn swarmList(gpa: std.mem.Allocator, args: SwarmDirArgs) !SwarmListing {
-    g_mutex.lock();
-    defer g_mutex.unlock();
-    const folder = try swarmFolder();
+    const folder = try swarmAcquire();
+    defer mediaRelease();
     const items = try folder.list(gpa, args.dir);
     const out = try gpa.alloc(SwarmItem, items.len);
     for (items, out) |it, *o| {
@@ -1167,9 +1177,10 @@ pub fn acceptCopiesSet(gpa: std.mem.Allocator, args: AcceptCopiesArgs) !BackupIn
 
 /// `swarm_sync`: pull every reachable device's changes now.
 pub fn swarmSync() !usize {
-    g_mutex.lock();
-    defer g_mutex.unlock();
-    return (try swarmFolder()).syncNow();
+    // Asks every device: holds the node, not g_mutex.
+    const swarm = try swarmAcquire();
+    defer mediaRelease();
+    return swarm.syncNow();
 }
 
 /// `swarm_add_file { dir }`: the system file picker, then the picked
@@ -1177,9 +1188,10 @@ pub fn swarmSync() !usize {
 pub fn swarmAddFile(gpa: std.mem.Allocator, dir: []const u8, picked_path: []const u8) ![]const u8 {
     const name = std.fs.path.basename(picked_path);
     if (!nomadfs.storage.dag.codec.isValidName(name)) return error.InvalidName;
-    g_mutex.lock();
-    defer g_mutex.unlock();
-    try (try swarmFolder()).addFile(dir, name, picked_path);
+    // Reads the whole file: holds the node, not g_mutex.
+    const swarm = try swarmAcquire();
+    defer mediaRelease();
+    try swarm.addFile(dir, name, picked_path);
     return gpa.dupe(u8, name);
 }
 
@@ -1398,19 +1410,19 @@ pub const SwarmMkdirArgs = struct {
 
 /// `swarm_mkdir { dir, name, session? }`.
 pub fn swarmMkdir(args: SwarmMkdirArgs) !void {
-    g_mutex.lock();
-    defer g_mutex.unlock();
+    const swarm = try swarmAcquire(); // and with it the session
+    defer mediaRelease();
     try checkSession(args.session);
-    try (try swarmFolder()).makeDir(args.dir, args.name); // exact: the page trims what it types
+    try swarm.makeDir(args.dir, args.name); // exact: the page trims what it types
 }
 
 pub const SwarmPathArgs = struct { path: []const u8 };
 
 /// `swarm_delete { path }`: a file, or a folder and everything in it.
 pub fn swarmDelete(args: SwarmPathArgs) !void {
-    g_mutex.lock();
-    defer g_mutex.unlock();
-    try (try swarmFolder()).remove(args.path);
+    const swarm = try swarmAcquire();
+    defer mediaRelease();
+    try swarm.remove(args.path);
 }
 
 pub const SwarmPathsArgs = struct { paths: []const []const u8 };
@@ -1419,9 +1431,8 @@ pub const SwarmPathsArgs = struct { paths: []const []const u8 };
 /// Answers how many were deleted (paths already gone are skipped).
 /// Holds the node, not g_mutex: a big delete takes a while.
 pub fn swarmDeleteMany(args: SwarmPathsArgs) !usize {
-    const handle = mediaAcquire() orelse return error.NotRunning;
+    const swarm = try swarmAcquire();
     defer mediaRelease();
-    const swarm = handle.node.swarm orelse return error.StorageDisabled;
     return swarm.removeMany(args.paths);
 }
 
@@ -1429,9 +1440,9 @@ pub const SwarmRenameArgs = struct { path: []const u8, name: []const u8 };
 
 /// `swarm_rename { path, name }`: in place, same parent folder.
 pub fn swarmRename(args: SwarmRenameArgs) !void {
-    g_mutex.lock();
-    defer g_mutex.unlock();
-    try (try swarmFolder()).rename(args.path, std.mem.trim(u8, args.name, " \t"));
+    const swarm = try swarmAcquire();
+    defer mediaRelease();
+    try swarm.rename(args.path, std.mem.trim(u8, args.name, " \t"));
 }
 
 pub const SwarmMoveArgs = struct { path: []const u8, to_dir: []const u8 };
@@ -1442,9 +1453,9 @@ pub fn swarmMove(gpa: std.mem.Allocator, args: SwarmMoveArgs) !void {
     const dir = std.mem.trim(u8, args.to_dir, " \t/");
     const name = std.fs.path.basename(args.path);
     const dest = if (dir.len == 0) try gpa.dupe(u8, name) else try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir, name });
-    g_mutex.lock();
-    defer g_mutex.unlock();
-    try (try swarmFolder()).move(args.path, dest, .{});
+    const swarm = try swarmAcquire();
+    defer mediaRelease();
+    try swarm.move(args.path, dest, .{});
 }
 
 // ---- File details (how NomadFS stores a file) ----
@@ -2293,6 +2304,11 @@ pub fn cacheInfo(gpa: std.mem.Allocator, args: ListArgs) !CacheInfo {
 pub fn cacheClear(gpa: std.mem.Allocator, args: ListArgs) !u64 {
     var config = config_mod.parseConfig(gpa, args.config_path) catch return error.ConfigInvalid;
     defer config.deinit(gpa);
+    if (mediaAcquire()) |handle| {
+        defer mediaRelease();
+        return nomadfs.settings.cacheClear(gpa, config, &handle.node);
+    }
+    // No node: none may start on the store meanwhile.
     g_mutex.lock();
     defer g_mutex.unlock();
     return nomadfs.settings.cacheClear(gpa, config, runningNode());

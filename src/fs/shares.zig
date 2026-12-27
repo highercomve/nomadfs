@@ -63,6 +63,8 @@ pub const ShareIndex = struct {
     published_since_snapshot_s: ?i64 = null,
     /// Serializes scans (the scanner's file cache is not shared).
     scan_mutex: sync.Mutex = .{},
+    /// Guarded by `scan_mutex`.
+    cache_loaded: bool = false,
     rescan_interval_ns: u64 = 30 * std.time.ns_per_s,
     /// A rescan looks at every file. A share's pause after one is at least
     /// this many times what it took, so that a share with a million files costs
@@ -92,8 +94,6 @@ pub const ShareIndex = struct {
         };
         store.external = self.files.external();
         self.scanner.cancel = &self.stopping;
-        // Remembered files are not re-read after a restart.
-        self.scanner.loadCache() catch |err| std.debug.print("share: no scan cache: {any}\n", .{err});
         return self;
     }
 
@@ -260,6 +260,15 @@ pub const ShareIndex = struct {
 
     /// Caller holds `scan_mutex`.
     fn scanLocked(self: *ShareIndex, name: []const u8) void {
+        // Files read before a restart are not read again. By the first scan,
+        // not at the node's start: seconds, for a million files.
+        if (!self.cache_loaded) {
+            self.scanner.loadCache() catch |err| {
+                if (err == error.ScanCancelled) return; // stopping
+                std.debug.print("share: no scan cache: {any}\n", .{err});
+            };
+            self.cache_loaded = true;
+        }
         const snap = blk: {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -1104,8 +1113,10 @@ test "shares: a restart reuses the scan cache instead of re-reading files" {
 
     const index = try ShareIndex.create(allocator, io, &store);
     defer index.destroy();
-    try testing.expectEqual(@as(u32, 2), index.scanner.remembered.count());
+    // Loaded by the first scan, not at the node's start.
+    try testing.expectEqual(@as(u32, 0), index.scanner.remembered.count());
     try index.add("docs", docs);
+    try testing.expectEqual(@as(u32, 2), index.scanner.remembered.count());
     try testing.expectEqual(@as(u64, 0), index.scanner.files_hashed);
     const snap = try index.snapshot(allocator);
     defer ShareIndex.freeSnapshot(allocator, snap);

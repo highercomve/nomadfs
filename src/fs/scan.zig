@@ -124,6 +124,7 @@ pub const Scanner = struct {
 
     /// ScanCache.open visitor: an entry from disk.
     pub fn put(self: *Scanner, path: []const u8, e: @import("scan_cache.zig").Entry) !void {
+        try self.checkCancelled();
         const gop = try self.remembered.getOrPut(self.allocator, path);
         if (!gop.found_existing) {
             gop.key_ptr.* = self.allocator.dupe(u8, path) catch |err| {

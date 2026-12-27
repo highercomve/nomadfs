@@ -105,6 +105,11 @@ pub const Manifest = struct {
     entries: std.StringArrayHashMapUnmanaged(Entry) = .empty,
     /// Lamport clock: above every version seen.
     clock: u64 = 0,
+    /// `digest` of the entries as they are; null after a change to them.
+    digest_now: ?[32]u8 = null,
+    /// Counts the live files deleted or replaced by another content: what
+    /// leaves blocks behind that nothing may need any more.
+    released: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) Manifest {
         return .{ .allocator = allocator };
@@ -172,7 +177,13 @@ pub const Manifest = struct {
     fn replace(self: *Manifest, entry: Entry) !void {
         if (!self.entries.contains(entry.path) and self.entries.count() >= max_entries) return error.ManifestTooLarge;
         const gop = try self.entries.getOrPut(self.allocator, entry.path);
-        if (gop.found_existing) gop.value_ptr.deinit(self.allocator);
+        self.digest_now = null;
+        if (gop.found_existing) {
+            const old = gop.value_ptr;
+            const same = !entry.deleted and entry.kind == .file and std.mem.eql(u8, &old.cid, &entry.cid);
+            if (!old.deleted and old.kind == .file and !same) self.released += 1;
+            old.deinit(self.allocator);
+        }
         gop.key_ptr.* = entry.path;
         gop.value_ptr.* = entry;
     }
@@ -324,6 +335,7 @@ pub const Manifest = struct {
         while (i < self.entries.count()) {
             const e = self.entries.values()[i];
             if (e.deleted and e.mtime != 0 and now > e.mtime and now - e.mtime > horizon) {
+                self.digest_now = null;
                 self.entries.swapRemoveAt(i);
                 e.deinit(self.allocator);
             } else i += 1;
@@ -348,8 +360,11 @@ pub const Manifest = struct {
     /// A digest of the content, the same whatever order the entries are in:
     /// two devices that converged have the same one, so a sync can skip
     /// sending a manifest that wouldn't change anything.
+    /// Remembered until the next change: it is asked for with every ping and
+    /// for every peer in each sync round.
     pub fn digest(self: *Manifest) [32]u8 {
-        return self.digestUnder("");
+        if (self.digest_now == null) self.digest_now = self.digestUnder("");
+        return self.digest_now.?;
     }
 
     /// The digest of the entries whose path starts with `prefix` ("Notes/"):
@@ -851,4 +866,59 @@ test "manifest: the digest ignores order, changes on edits, and agrees once sync
     const before = a.digest();
     _ = try a.edit("one.txt", .{ .cid = cid2, .size = 11 }, dev_a, "Desk");
     try testing.expect(!std.mem.eql(u8, &before, &a.digest()));
+}
+
+test "manifest: the remembered digest follows every change" {
+    const allocator = std.testing.allocator;
+    var a = Manifest.init(allocator);
+    defer a.deinit();
+    const Check = struct {
+        fn fresh(m: *Manifest) !void {
+            const remembered = m.digest();
+            try std.testing.expectEqual(m.digestUnder(""), remembered);
+            try std.testing.expectEqual(remembered, m.digest());
+        }
+    };
+    const me: DeviceId = @splat(1);
+    try Check.fresh(&a);
+    _ = try a.edit("x.txt", .{ .cid = @splat(1), .size = 1, .mtime = 5 }, me, "A");
+    try Check.fresh(&a);
+    _ = try a.edit("x.txt", .{ .cid = @splat(2), .size = 2, .mtime = 6 }, me, "A");
+    try Check.fresh(&a);
+    // A peer's: a new file, and one that wins over ours.
+    var b = Manifest.init(allocator);
+    defer b.deinit();
+    _ = try b.merge(a.get("x.txt").?);
+    _ = try b.edit("x.txt", .{ .cid = @splat(3), .size = 3, .mtime = 7 }, @splat(2), "B");
+    _ = try b.edit("y.txt", .{ .cid = @splat(4), .size = 4, .mtime = 7 }, @splat(2), "B");
+    for ([_][]const u8{ "x.txt", "y.txt" }) |p| {
+        try std.testing.expect(try a.merge(b.get(p).?));
+        try Check.fresh(&a);
+    }
+    try std.testing.expectEqual(b.digest(), a.digest());
+    // A deletion, and its tombstone going after 90 days.
+    _ = try a.edit("y.txt", .{ .deleted = true, .mtime = 8 }, me, "A");
+    try Check.fresh(&a);
+    const before = a.digest();
+    a.pruneTombstones(8 + 91 * 24 * 60 * 60);
+    try std.testing.expect(a.get("y.txt") == null);
+    try Check.fresh(&a);
+    try std.testing.expect(!std.mem.eql(u8, &before, &a.digest()));
+}
+
+test "manifest: only what leaves blocks behind counts as released" {
+    var m = Manifest.init(std.testing.allocator);
+    defer m.deinit();
+    const me: DeviceId = @splat(1);
+    _ = try m.edit("new.txt", .{ .cid = @splat(1) }, me, "A");
+    _ = try m.edit("dir", .{ .kind = .dir }, me, "A");
+    _ = try m.edit("dir", .{ .kind = .dir, .deleted = true }, me, "A");
+    _ = try m.edit("new.txt", .{ .cid = @splat(1), .mtime = 9 }, me, "A"); // touched, same content
+    try std.testing.expectEqual(@as(u64, 0), m.released);
+    _ = try m.edit("new.txt", .{ .cid = @splat(2) }, me, "A");
+    try std.testing.expectEqual(@as(u64, 1), m.released);
+    _ = try m.edit("new.txt", .{ .deleted = true }, me, "A");
+    try std.testing.expectEqual(@as(u64, 2), m.released);
+    _ = try m.edit("new.txt", .{ .cid = @splat(3) }, me, "A"); // back: nothing goes
+    try std.testing.expectEqual(@as(u64, 2), m.released);
 }
