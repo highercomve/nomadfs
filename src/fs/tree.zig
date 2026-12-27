@@ -226,6 +226,7 @@ test "tree: scan a folder, list it and read ranges" {
     const allocator = testing.allocator;
     const io = testing.io;
     const scan = @import("scan.zig");
+    const filestore = @import("filestore.zig");
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -247,9 +248,14 @@ test "tree: scan a folder, list it and read ranges" {
 
     const share_path = try std.fs.path.join(allocator, &.{ tmp_path, "share" });
     defer allocator.free(share_path);
+    var files = filestore.Filestore.init(allocator, io);
+    defer files.deinit();
+    store.external = files.external();
+    const table = try files.prepare("share", share_path, 1);
+    defer files.release(table);
     var scanner = scan.Scanner.init(allocator, io, &store);
     defer scanner.deinit();
-    const result = try scanner.scan(share_path);
+    const result = try scanner.scan(&files, table);
     try testing.expectEqual(@as(u64, 2), result.files);
     try testing.expectEqual(@as(u64, 11 + big.len), result.size);
 
@@ -275,9 +281,9 @@ test "tree: scan a folder, list it and read ranges" {
     try testing.expectError(error.FileNotFound, resolve(allocator, loader, result.root, "nope"));
 
     // An unchanged rescan reproduces the same root; an edit changes it.
-    const again = try scanner.scan(share_path);
+    const again = try scanner.scan(&files, table);
     try testing.expectEqualSlices(u8, &result.root, &again.root);
     try tmp.dir.writeFile(io, .{ .sub_path = "share/hello.txt", .data = "hello there" });
-    const edited = try scanner.scan(share_path);
+    const edited = try scanner.scan(&files, table);
     try testing.expect(!std.mem.eql(u8, &result.root, &edited.root));
 }

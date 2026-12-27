@@ -3,13 +3,13 @@
 //! listing its children by name. The folder's root CID changes whenever
 //! anything under it changes, and unchanged files reuse their blocks.
 //!
-//! With a filestore target set, file bytes are not copied: leaves are
-//! recorded as (file, offset, length) and served from the files themselves
-//! (filestore.zig); only dir and parent blocks enter the store.
+//! File bytes are not copied: leaves are recorded as (file, offset, length)
+//! and served from the files themselves (filestore.zig); only dir and parent
+//! blocks enter the store.
 //!
-//! Files whose size and mtime match the previous scan are not re-read: the
-//! scanner remembers their CIDs, across restarts too
-//! with a scan cache (scan_cache.zig). Symlinks, devices, sockets, names a peer
+//! Files the file system says are as at the previous scan are not re-read:
+//! the share's index has their CIDs (file_index.zig), across restarts too
+//! (scan_cache.zig). Symlinks, devices, sockets, names a peer
 //! could not map onto its own filesystem, and entries that cannot be read
 //! are skipped rather than failing the whole share.
 //!
@@ -17,12 +17,15 @@
 //! root of everything scanned so far, every `Progress.interval_ns``.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const storage = @import("../storage/mod.zig");
 const sync = @import("../sync.zig");
 const codec = storage.dag.codec;
 const StorageEngine = storage.engine.StorageEngine;
 const Block = storage.block.Block;
 const filestore = @import("filestore.zig");
+const file_index = @import("file_index.zig");
+const FileIndex = file_index.FileIndex;
 const ScanCache = @import("scan_cache.zig").ScanCache;
 
 pub const Cid = codec.Cid;
@@ -36,20 +39,6 @@ pub const Result = struct {
     size: u64,
     files: u64,
 };
-
-const Remembered = struct {
-    size: u64,
-    mtime_ns: i96,
-    ctime_ns: i96,
-    inode: u64,
-    cid: Cid,
-    /// The scan that last saw the file (pruning).
-    generation: u32 = 0,
-};
-
-/// The scan that last saw a folder stamps it last, after everything in it:
-/// what has the root's stamp was in the root's scan, which was finished.
-const RememberedDir = struct { cid: Cid, generation: u32 };
 
 /// Called during a long scan with a root of what has been scanned so far
 /// (partial directories included). An error aborts the scan.
@@ -65,28 +54,31 @@ pub const Scanner = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     store: *StorageEngine,
-    /// Absolute file path -> what the last scan built from it.
-    remembered: std.StringHashMapUnmanaged(Remembered) = .empty,
-    /// When set, leaves are indexed in the share instead of stored as
-    /// blocks. Dir and parent blocks are stored either way.
-    target: ?filestore.Filestore.Target = null,
+    /// The share being scanned. Its folders are stamped with the number of
+    /// the scan that last stored them, a folder after everything in it: what
+    /// has the root's stamp was in the root's scan, which was finished.
+    table: *filestore.Table = undefined,
     /// The chunking buffers, reused for every file (allocated on first use).
     scratch: ?storage.dag.DagBuilder.Scratch = null,
-    /// What `remembered` is saved to (loadCache).
-    cache: ?ScanCache = null,
-    /// Absolute folder path -> its dir block. Unlike `remembered`, not saved.
-    dirs: std.StringHashMapUnmanaged(RememberedDir) = .empty,
+    /// What a folder's listing is read into, a piece at a time: big, so that
+    /// a big folder takes few calls. One folder at a time (allocated on first
+    /// use).
+    listing: ?[]align(@alignOf(usize)) u8 = null,
     /// Set for the next scan only (scan clears it): the root of the last
     /// scan that is still served, so no collection drops its blocks. The dir
     /// blocks that are the same as in it are not written again.
     published: ?Cid = null,
-    /// `dirs` entries of this generation are part of `published`.
+    /// Folders with this stamp, and files last seen by this scan, are part
+    /// of `published`.
     published_generation: ?u32 = null,
     /// While this says true, a scan ends soon with error.ScanCancelled,
     /// even in the middle of a file. What it hashed so far is remembered.
     cancel: ?*const std.atomic.Value(bool) = null,
-    /// The scan in progress, for `Remembered.generation`.
+    /// The number of the scan in progress; never 0, which stands for none.
     generation: u32 = 0,
+    /// Another share has some of the same files (Filestore.elsewhere).
+    overlaps: bool = false,
+    files: ?*filestore.Filestore = null,
     /// Set for the next scan only (scan clears it).
     progress: ?Progress = null,
     /// The directories being scanned, outermost first (progress reports).
@@ -95,8 +87,10 @@ pub const Scanner = struct {
     files_seen: u64 = 0,
     /// Files read and hashed (not reused), since init.
     files_hashed: u64 = 0,
-    /// How long reading and hashing them took, since init.
+    /// How long reading and hashing them took, since init, and loading scan
+    /// caches.
     hash_ms: u64 = 0,
+    load_ms: u64 = 0,
 
     const Frame = struct {
         name: []const u8,
@@ -104,7 +98,7 @@ pub const Scanner = struct {
         total: *const u64,
         /// The folder's subfolders, in scan order; those from `next_dir`
         /// on aren't reached yet (the one before it is being scanned).
-        dirs: []const []const u8,
+        dirs: []const [:0]const u8,
         next_dir: *const usize,
     };
 
@@ -112,153 +106,86 @@ pub const Scanner = struct {
         return .{ .allocator = allocator, .io = io, .store = store };
     }
 
-    /// Loads the scan cache kept in the store's directory, and saves to it
-    /// from then on. Without it every start re-reads every shared file.
-    pub fn loadCache(self: *Scanner) !void {
-        if (self.cache != null) return;
-        self.cache = try ScanCache.open(self.allocator, self.io, self.store.root_dir, self);
-        std.debug.print("share: scan cache has {d} files\n", .{self.remembered.count()});
-    }
-
-    /// ScanCache.open visitor: an entry from disk.
-    pub fn put(self: *Scanner, path: []const u8, e: @import("scan_cache.zig").Entry) !void {
-        try self.checkCancelled();
-        const gop = try self.remembered.getOrPut(self.allocator, path);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = self.allocator.dupe(u8, path) catch |err| {
-                self.remembered.removeByPtr(gop.key_ptr);
-                return err;
-            };
-        }
-        gop.value_ptr.* = .{ .size = e.size, .mtime_ns = e.mtime_ns, .ctime_ns = e.ctime_ns, .inode = e.inode, .cid = e.cid };
-    }
-
-    /// ScanCache.open visitor: a forgotten entry.
-    pub fn drop(self: *Scanner, path: []const u8) !void {
-        const kv = self.remembered.fetchRemove(path) orelse return;
-        self.allocator.free(kv.key);
-    }
-
     pub fn deinit(self: *Scanner) void {
-        if (self.cache) |*c| c.close();
         self.frames.deinit(self.allocator);
         if (self.scratch) |*sc| sc.deinit(self.allocator);
-        var it = self.remembered.iterator();
-        while (it.next()) |e| {
-            self.allocator.free(e.key_ptr.*);
-        }
-        self.remembered.deinit(self.allocator);
-        var dirs = self.dirs.keyIterator();
-        while (dirs.next()) |path| self.allocator.free(path.*);
-        self.dirs.deinit(self.allocator);
+        if (self.listing) |buf| self.allocator.free(buf);
     }
 
-    /// Builds the tree for the folder at `path` (absolute or cwd-relative).
-    pub fn scan(self: *Scanner, path: []const u8) !Result {
+    /// Reads what an earlier run learned about the files. Without it every
+    /// start re-reads every shared file.
+    fn loadCache(self: *Scanner) !void {
+        const table = self.table;
+        if (table.cache_loaded) return;
+        const started = sync.monotonicMillis();
+        defer self.load_ms += @intCast(@max(0, sync.monotonicMillis() - started));
+        table.cache = ScanCache.open(self.allocator, self.io, self.store.root_dir, &table.index, self.cancel) catch |err| {
+            if (err == error.ScanCancelled) return error.ScanCancelled;
+            std.debug.print("share '{s}': no scan cache: {any}\n", .{ table.name, err });
+            return;
+        };
+        table.cache_loaded = true;
+        std.debug.print("share '{s}': scan cache has {d} files\n", .{ table.name, table.index.files.live });
+    }
+
+    /// Builds the tree for the folder of `table`, one of `files`.
+    pub fn scan(self: *Scanner, files: *filestore.Filestore, table: *filestore.Table) !Result {
+        self.table = table;
+        self.files = files;
+        const ix = &table.index;
         defer self.progress = null;
         defer self.frames.clearRetainingCapacity();
-        defer if (self.target) |target| target.sweep();
+        const published = self.published;
+        self.published = null;
+        // One of two shares of the same folder keeps the cache.
+        const overlap = files.overlap(table);
+        self.overlaps = overlap != .none;
+        if (overlap == .same_cache) table.cache_loaded = true else try self.loadCache();
+        defer if (table.cache) |*c| c.save(ix) catch |err| std.debug.print("share: saving the scan cache failed: {any}\n", .{err});
+
         // Why nothing with the root's stamp can have been collected: a scan
         // stamps a folder once its block is stored and its parent will list
-        // it (one it leaves out is forgotten, forgetDirs), and the root last.
-        // So all of them hang from that root, which `published` says is
-        // still this share's, and a collection keeps what a share's root
-        // reaches. `published` must never be any other root.
+        // it (one it leaves out is unstamped), and the root last. So all of
+        // them hang from that root, which `published` says is still this
+        // share's, and a collection keeps what a share's root reaches.
+        // `published` must never be any other root.
+        const top = ix.folders.at(0);
         self.published_generation = null;
-        if (self.published) |root| if (self.dirs.get(path)) |last| {
-            if (std.mem.eql(u8, &last.cid, &root)) self.published_generation = last.generation;
+        if (published) |root| if (top.stamp != 0 and std.mem.eql(u8, &top.cid, &root)) {
+            self.published_generation = top.stamp;
         };
-        self.published = null;
-        self.generation +%= 1;
+        table.scans +%= 1;
+        if (table.scans == 0) table.scans = 1;
+        self.generation = table.scans;
         self.files_seen = 0;
         if (self.progress) |p| self.next_report_ns = now(self.io) + p.first_ns;
 
-        var dir = try std.Io.Dir.cwd().openDir(self.io, path, .{ .iterate = true });
+        var dir = try std.Io.Dir.cwd().openDir(self.io, if (table.root.len == 0) std.fs.path.sep_str else table.root, .{ .iterate = true });
         defer dir.close(self.io);
-        var files: u64 = 0;
-        const node = try self.scanDir(dir, "", path, 0, &files);
-        if (self.target) |target| try target.forgetUnseen(self.generation);
-        self.forgetUnseen(path);
-        self.saveCache();
-        return .{ .root = node.cid, .size = node.size, .files = files };
+        var count: u64 = 0;
+        const size = try self.scanDir(dir, "", 0, 0, &count);
+        ix.forgetUnseen(self.generation, Dropped{ .table = table });
+        return .{ .root = ix.folders.at(0).cid, .size = size, .files = count };
     }
 
-    /// Drops what's remembered under `root` that this scan didn't see
-    /// (deleted or moved files).
-    fn forgetUnseen(self: *Scanner, root: []const u8) void {
-        var dirs = self.dirs.iterator();
-        while (dirs.next()) |e| {
-            if (e.value_ptr.generation == self.generation or !isUnder(e.key_ptr.*, root)) continue;
-            self.allocator.free(e.key_ptr.*);
-            self.dirs.removeByPtr(e.key_ptr);
-        }
-        var it = self.remembered.iterator();
-        while (it.next()) |e| {
-            if (e.value_ptr.generation == self.generation or !isUnder(e.key_ptr.*, root)) continue;
-            if (self.cache) |*c| c.drop(e.key_ptr.*) catch {};
-            self.allocator.free(e.key_ptr.*);
-            self.remembered.removeByPtr(e.key_ptr);
-        }
-    }
+    const Dropped = struct {
+        table: *filestore.Table,
 
-    fn isUnder(path: []const u8, root: []const u8) bool {
-        if (!std.mem.startsWith(u8, path, root)) return false;
-        return root.len == 0 or std.fs.path.isSep(root[root.len - 1]) or
-            (path.len > root.len and std.fs.path.isSep(path[root.len]));
-    }
-
-    /// Forgets the folder at `path` and what is in it: this scan left it out,
-    /// so what it stored for them is part of no published tree, whatever
-    /// their stamps say, and may be collected.
-    fn forgetDirs(self: *Scanner, path: []const u8) void {
-        // Files: as not seen by this scan (forgetUnseen drops them).
-        var files = self.remembered.iterator();
-        while (files.next()) |e| {
-            if (isUnder(e.key_ptr.*, path)) e.value_ptr.generation = self.generation -% 1;
-        }
-        var dirs = self.dirs.iterator();
-        while (dirs.next()) |e| {
-            if (!std.mem.eql(u8, e.key_ptr.*, path) and !isUnder(e.key_ptr.*, path)) continue;
-            self.allocator.free(e.key_ptr.*);
-            self.dirs.removeByPtr(e.key_ptr);
-        }
-    }
-
-    /// Stores the dir block of the folder at `path`, unless the published
-    /// tree has the same one: a rescan of a big share that changed nothing
-    /// then writes nothing.
-    fn putDir(self: *Scanner, path: []const u8, block: Block) !void {
-        const kept = if (self.dirs.get(path)) |dir|
-            std.mem.eql(u8, &dir.cid, &block.cid) and self.published_generation == dir.generation
-        else
-            false;
-        if (!kept) try self.store.put(block);
-        // Only now that the store has it: a stamp stands for a block.
-        const gop = try self.dirs.getOrPut(self.allocator, path);
-        if (!gop.found_existing) gop.key_ptr.* = self.allocator.dupe(u8, path) catch |err| {
-            self.dirs.removeByPtr(gop.key_ptr);
-            return err;
-        };
-        gop.value_ptr.* = .{ .cid = block.cid, .generation = self.generation };
-    }
-
-    fn saveCache(self: *Scanner) void {
-        const cache = &(self.cache orelse return);
-        cache.flush() catch |err| std.debug.print("share: saving the scan cache failed: {any}\n", .{err});
-        if (cache.wantsCompaction(self.remembered.count())) {
-            var it = CompactionIterator{ .inner = self.remembered.iterator() };
-            cache.compact(&it) catch |err| std.debug.print("share: compacting the scan cache failed: {any}\n", .{err});
-        }
-    }
-
-    const CompactionIterator = struct {
-        inner: std.StringHashMapUnmanaged(Remembered).Iterator,
-
-        pub fn next(self: *CompactionIterator) ?struct { path: []const u8, entry: @import("scan_cache.zig").Entry } {
-            const e = self.inner.next() orelse return null;
-            return .{ .path = e.key_ptr.*, .entry = cacheEntry(e.value_ptr.*) };
+        pub fn drop(self: Dropped, ix: *const FileIndex, folder: u32, name: []const u8) void {
+            if (self.table.cache) |*c| c.drop(ix, folder, name) catch {};
         }
     };
+
+    /// Stores the dir block of a folder, unless the published tree has the
+    /// same one: a rescan of a big share that changed nothing then writes
+    /// nothing.
+    fn putDir(self: *Scanner, folder: u32, block: Block) !void {
+        const f = self.table.index.folders.at(folder);
+        if (f.stamp == 0 or f.stamp != self.published_generation or !std.mem.eql(u8, &f.cid, &block.cid)) try self.store.put(block);
+        // Only now that the store has it: a stamp stands for a block.
+        f.cid = block.cid;
+        f.stamp = self.generation;
+    }
 
     /// Flushes what has been scanned so far as a consistent tree and calls
     /// `progress.reportFn`. Does nothing until `next_report_ns`.
@@ -296,13 +223,14 @@ pub const Scanner = struct {
             child = .{ .name = frame.name, .cid = &child_cid, .size = size, .kind = .dir, .mtime = 0 };
         }
         const root = child orelse return;
-        self.saveCache();
+        if (self.table.cache) |*c| c.flush() catch |err| std.debug.print("share: saving the scan cache failed: {any}\n", .{err});
         try p.reportFn(p.ctx, .{ .root = child_cid, .size = root.size, .files = self.files_seen });
     }
 
-    const Node = struct { cid: Cid, size: u64 };
-
-    fn scanDir(self: *Scanner, dir: std.Io.Dir, name: []const u8, path: []const u8, depth: u8, files: *u64) anyerror!Node {
+    /// Stamps the folder and records its dir block's CID in the index.
+    /// Returns the size of the files under it.
+    fn scanDir(self: *Scanner, dir: std.Io.Dir, name: []const u8, folder: u32, depth: u8, files: *u64) anyerror!u64 {
+        const ix = &self.table.index;
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -310,9 +238,11 @@ pub const Scanner = struct {
         // The whole listing first: the files go before the subfolders (a
         // folder's own files show up before a deep subtree is done), and a
         // progress report can list the subfolders not reached yet.
-        var file_names: std.ArrayList([]const u8) = .empty;
-        var dir_names: std.ArrayList([]const u8) = .empty;
-        var it = dir.iterate();
+        var file_names: std.ArrayList([:0]const u8) = .empty;
+        var dir_names: std.ArrayList([:0]const u8) = .empty;
+        if (self.listing == null) self.listing = try self.allocator.alignedAlloc(u8, .of(usize), 32 * 1024);
+        var it: std.Io.Dir.Reader = .init(dir, self.listing.?);
+        it.state = .reading; // just opened: nothing to rewind
         while (try it.next(self.io)) |entry| {
             try self.checkCancelled();
             if (!codec.isValidName(entry.name)) continue;
@@ -322,13 +252,13 @@ pub const Scanner = struct {
                 if (stat) |st| kind = st.kind;
             }
             switch (kind) {
-                .file => try file_names.append(arena, try arena.dupe(u8, entry.name)),
-                .directory => if (depth + 1 < max_depth) try dir_names.append(arena, try arena.dupe(u8, entry.name)),
+                .file => try file_names.append(arena, try arena.dupeZ(u8, entry.name)),
+                .directory => if (depth + 1 < max_depth) try dir_names.append(arena, try arena.dupeZ(u8, entry.name)),
                 else => {},
             }
         }
 
-        var entries: std.ArrayList(codec.DirEntry) = .empty;
+        var entries: std.ArrayList(codec.DirEntry) = try .initCapacity(arena, file_names.items.len + dir_names.items.len);
         var total: u64 = 0;
         var next_dir: usize = 0;
         try self.frames.append(self.allocator, .{
@@ -342,15 +272,14 @@ pub const Scanner = struct {
 
         for (file_names.items) |file_name| {
             try self.checkCancelled();
-            const child_path = try std.fs.path.join(arena, &.{ path, file_name });
-            const built = self.scanFile(dir, file_name, child_path) catch |err| {
+            const built = self.scanFile(dir, folder, file_name) catch |err| {
                 if (err == error.ScanCancelled) return err;
-                std.debug.print("share: skipping {s}: {any}\n", .{ child_path, err });
+                self.skipped(folder, file_name, err);
                 continue;
             };
-            try entries.append(arena, .{
+            entries.appendAssumeCapacity(.{
                 .name = file_name,
-                .cid = try arena.dupe(u8, &built.cid),
+                .cid = built.cid,
                 .size = built.size,
                 .kind = .file,
                 .mtime = built.mtime,
@@ -369,42 +298,53 @@ pub const Scanner = struct {
         for (dir_names.items, 0..) |dir_name, i| {
             try self.checkCancelled();
             next_dir = i + 1;
-            const child_path = try std.fs.path.join(arena, &.{ path, dir_name });
-            var sub = dir.openDir(self.io, dir_name, .{ .iterate = true, .follow_symlinks = false }) catch |err| {
-                std.debug.print("share: skipping {s}: {any}\n", .{ child_path, err });
+            var sub = enter(self.io, dir, dir_name) catch |err| {
+                self.skipped(folder, dir_name, err);
                 continue;
             };
             defer sub.close(self.io);
             const mtime = mtimeSeconds((sub.stat(self.io) catch null));
-            const child = self.scanDir(sub, dir_name, child_path, depth + 1, files) catch |err| switch (err) {
+            const child = try ix.addFolder(folder, dir_name);
+            const size = self.scanDir(sub, dir_name, child, depth + 1, files) catch |err| switch (err) {
                 error.ScanCancelled => return err,
                 else => {
-                    std.debug.print("share: skipping {s}: {any}\n", .{ child_path, err });
-                    self.forgetDirs(child_path);
+                    self.skipped(folder, dir_name, err);
+                    // What this scan stored for it and what is in it is part
+                    // of no published tree, and may be collected.
+                    ix.unstamp(child);
                     continue;
                 },
             };
-            try entries.append(arena, .{
+            entries.appendAssumeCapacity(.{
                 .name = dir_name,
-                .cid = try arena.dupe(u8, &child.cid),
-                .size = child.size,
+                .cid = &ix.folders.at(child).cid,
+                .size = size,
                 .kind = .dir,
                 .mtime = mtime,
             });
-            total += child.size;
+            total += size;
         }
 
         try self.checkCancelled();
         sortEntries(entries.items);
         const bytes = try codec.encodeDir(self.allocator, entries.items);
         defer self.allocator.free(bytes);
-        const block = Block.new(bytes);
-        try self.putDir(path, block);
-        return .{ .cid = block.cid, .size = total };
+        try self.putDir(folder, Block.new(bytes));
+        return total;
+    }
+
+    fn skipped(self: *Scanner, folder: u32, name: []const u8, err: anyerror) void {
+        const ix = &self.table.index;
+        const inside = self.allocator.alloc(u8, ix.folderLen(folder)) catch return;
+        defer self.allocator.free(inside);
+        ix.writeFolder(folder, inside);
+        const sep = std.fs.path.sep_str;
+        std.debug.print("share: skipping {s}{s}{s}{s}{s}: {any}\n", .{ ix.root, sep, inside, if (inside.len > 0) sep else "", name, err });
     }
 
     fn checkCancelled(self: *const Scanner) error{ScanCancelled}!void {
         if (self.cancel) |c| if (c.load(.acquire)) return error.ScanCancelled;
+        if (self.table.gone.load(.acquire)) return error.ScanCancelled;
     }
 
     /// The file being hashed, until the scan is cancelled.
@@ -418,49 +358,84 @@ pub const Scanner = struct {
         }
     };
 
-    const Built = struct { cid: Cid, size: u64, mtime: u64 };
+    /// `cid` points into the index: as long as the scan goes on.
+    const Built = struct { cid: *const Cid, size: u64, mtime: u64 };
 
-    fn scanFile(self: *Scanner, dir: std.Io.Dir, name: []const u8, full_path: []const u8) !Built {
-        const stat = try dir.statFile(self.io, name, .{ .follow_symlinks = false });
+    fn scanFile(self: *Scanner, dir: std.Io.Dir, folder: u32, name: [:0]const u8) !Built {
+        const ix = &self.table.index;
+        const stat = try look(self.io, dir, name);
         if (stat.kind != .file) return error.NotRegularFile;
-        if (self.remembered.getPtr(full_path)) |seen| {
-            if (seen.size == stat.size and seen.mtime_ns == stat.mtime.nanoseconds and
-                seen.ctime_ns == stat.ctime.nanoseconds and seen.inode == stat.inode)
-            {
-                if (try self.reuseFile(full_path, seen.*)) {
-                    seen.generation = self.generation;
-                    return .{ .cid = seen.cid, .size = seen.size, .mtime = mtimeSeconds(stat) };
-                }
-            }
-        }
+        const hash = hashOf(stat, stat.size);
+        const known = ix.findFile(folder, name);
+        if (known) |id| if (ix.files.at(id).stat == hash and try self.reuseFile(id, stat.size)) {
+            return .{ .cid = &ix.files.at(id).cid, .size = stat.size, .mtime = mtimeSeconds(stat) };
+        };
+        if (self.overlaps) if (try self.copyFile(folder, name, hash, stat.size)) |id| {
+            return .{ .cid = &ix.files.at(id).cid, .size = stat.size, .mtime = mtimeSeconds(stat) };
+        };
 
         var file = try filestore.openRegular(self.io, dir, name);
         defer file.close(self.io);
-        return self.hashFile(file, try file.stat(self.io), full_path);
+        return self.hashFile(file, try file.stat(self.io), folder, name);
     }
 
-    fn reuseFile(self: *Scanner, path: []const u8, seen: Remembered) !bool {
-        const target = self.target orelse return true;
+    /// Whether what the index has of a file that has not changed can stay.
+    fn reuseFile(self: *Scanner, id: u32, size: u64) !bool {
+        const ix = &self.table.index;
+        const f = ix.files.at(id);
         // Its parent blocks are safe if it is in the published tree (see
         // published_generation). Seen by a scan that failed later, they hang
         // from nothing: still there, they are kept from now on; if not, the
         // file is read again.
         if (self.published_generation) |published| {
-            if (seen.generation != published and !try self.refreshParents(&seen.cid, seen.size)) return false;
+            if (f.seen != published and !try self.refreshParents(&f.cid, size)) return false;
         }
-        if (try target.reuseFile(path, seen.cid, self.generation)) return true;
-        // A new table can reuse the parent blocks kept on disk.
-        const leaves = if (seen.size == 0) &.{} else (self.leavesFromStore(seen.cid, seen.size) catch null) orelse return false;
-        defer self.allocator.free(leaves);
-        try target.setFile(path, seen.cid, self.generation, leaves);
+        // From the scan cache, which doesn't have the leaves.
+        if (f.leaves == 0 and size > 0) {
+            if (isOneLeaf(size)) {
+                try ix.setLeaves(id, &.{.{ .cid = f.cid, .offset = 0, .len = @intCast(size) }});
+            } else {
+                const leaves = (self.leavesFromStore(f.cid, size) catch null) orelse return false;
+                defer self.allocator.free(leaves);
+                try ix.setLeaves(id, leaves);
+            }
+        }
+        f.seen = self.generation;
         return true;
+    }
+
+    /// Takes what another share has of the same file, unread.
+    fn copyFile(self: *Scanner, folder: u32, name: []const u8, hash: u64, size: u64) !?u32 {
+        const ix = &self.table.index;
+        const inside = try self.allocator.alloc(u8, ix.folderLen(folder));
+        defer self.allocator.free(inside);
+        ix.writeFolder(folder, inside);
+        const path = try std.fs.path.join(self.allocator, &.{ if (ix.root.len == 0) std.fs.path.sep_str else ix.root, inside, name });
+        defer self.allocator.free(path);
+        const cid = self.files.?.elsewhere(self.table, path, hash) orelse return null;
+        if (!try self.refreshParents(&cid, size)) return null;
+        const leaves = if (size == 0) &.{} else (self.leavesFromStore(cid, size) catch null) orelse return null;
+        defer self.allocator.free(leaves);
+        return try self.record(folder, name, hash, &cid, leaves);
+    }
+
+    fn record(self: *Scanner, folder: u32, name: []const u8, hash: u64, cid: *const Cid, leaves: []const filestore.Leaf) !u32 {
+        const id = try self.table.index.setFile(folder, name, hash, cid, self.generation, leaves);
+        if (self.table.cache) |*c| c.put(&self.table.index, folder, name, hash, cid) catch {};
+        return id;
+    }
+
+    /// The chunker never cuts one this small: its root is its only leaf.
+    fn isOneLeaf(size: u64) bool {
+        return size > 0 and size <= storage.dag.builder.chunk_params.min_size;
     }
 
     /// Refreshes the parent blocks of the file DAG at `root` (its leaves are
     /// the file itself); false when one is missing.
     fn refreshParents(self: *Scanner, root: *const Cid, size: u64) !bool {
+        if (isOneLeaf(size)) return true;
         // First, so that none can go between looking and refreshing.
-        if (!self.store.refresh(root)) return size <= storage.dag.builder.chunk_params.max_size; // one leaf
+        if (!self.store.refresh(root)) return size > 0 and size <= storage.dag.builder.chunk_params.max_size; // one leaf; an empty file's is stored
         const bytes = switch (try self.store.getLocalNode(root, self.allocator)) {
             .missing => return false,
             .leaf => return true,
@@ -476,7 +451,7 @@ pub const Scanner = struct {
         return true;
     }
 
-    fn hashFile(self: *Scanner, file: std.Io.File, stat: std.Io.File.Stat, full_path: []const u8) !Built {
+    fn hashFile(self: *Scanner, file: std.Io.File, stat: std.Io.File.Stat, folder: u32, name: []const u8) !Built {
         const started = sync.monotonicMillis();
         defer self.hash_ms += @intCast(@max(0, sync.monotonicMillis() - started));
         var leaves: std.ArrayList(filestore.Leaf) = .empty;
@@ -488,7 +463,7 @@ pub const Scanner = struct {
             .allocator = self.allocator,
             .store = self.store,
             .layout = .Balanced,
-            .leaf_sink = if (self.target != null) collector.sink() else null,
+            .leaf_sink = collector.sink(),
             .scratch = &self.scratch.?,
         };
         var reader = HashReader{ .scanner = self, .inner = .{ .io = self.io, .file = file } };
@@ -497,28 +472,10 @@ pub const Scanner = struct {
         defer self.allocator.free(root);
         const cid: Cid = root[0..codec.cid_len].*;
 
-        const gop = try self.remembered.getOrPut(self.allocator, full_path);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = self.allocator.dupe(u8, full_path) catch |err| {
-                self.remembered.removeByPtr(gop.key_ptr);
-                return err;
-            };
-        }
-        errdefer if (!gop.found_existing) {
-            self.allocator.free(gop.key_ptr.*);
-            self.remembered.removeByPtr(gop.key_ptr);
-        };
-        if (self.target) |target| try target.setFile(full_path, cid, self.generation, leaves.items);
-        gop.value_ptr.* = .{
-            .size = reader.inner.offset,
-            .mtime_ns = stat.mtime.nanoseconds,
-            .ctime_ns = stat.ctime.nanoseconds,
-            .inode = @intCast(stat.inode),
-            .cid = cid,
-            .generation = self.generation,
-        };
-        if (self.cache) |*c| c.put(full_path, cacheEntry(gop.value_ptr.*)) catch {};
-        return .{ .cid = cid, .size = reader.inner.offset, .mtime = mtimeSeconds(stat) };
+        // The size as read: if it differs, the next scan reads it again.
+        const size = reader.inner.offset;
+        const id = try self.record(folder, name, hashOf(stat, size), &cid, leaves.items);
+        return .{ .cid = &self.table.index.files.at(id).cid, .size = size, .mtime = mtimeSeconds(stat) };
     }
 
     /// The leaves of the file DAG at `root`, read from its parent blocks in
@@ -527,6 +484,10 @@ pub const Scanner = struct {
     fn leavesFromStore(self: *Scanner, root: Cid, size: u64) !?[]filestore.Leaf {
         var leaves: std.ArrayList(filestore.Leaf) = .empty;
         defer leaves.deinit(self.allocator);
+        if (isOneLeaf(size)) {
+            try leaves.append(self.allocator, .{ .cid = root, .offset = 0, .len = @intCast(size) });
+            return try leaves.toOwnedSlice(self.allocator);
+        }
         const bytes = switch (try self.store.getLocalNode(&root, self.allocator)) {
             .missing, .leaf => {
                 // A single leaf, either shared directly or also stored locally.
@@ -587,21 +548,51 @@ pub const Scanner = struct {
 };
 
 fn sortEntries(entries: []codec.DirEntry) void {
-    std.mem.sort(codec.DirEntry, entries, {}, struct {
+    std.mem.sortUnstable(codec.DirEntry, entries, {}, struct {
         fn lessThan(_: void, a: codec.DirEntry, b: codec.DirEntry) bool {
             return std.mem.order(u8, a.name, b.name) == .lt;
         }
     }.lessThan);
 }
 
-fn cacheEntry(r: Remembered) @import("scan_cache.zig").Entry {
-    return .{
-        .size = r.size,
-        .mtime_ns = @intCast(std.math.clamp(r.mtime_ns, std.math.minInt(i64), std.math.maxInt(i64))),
-        .ctime_ns = @intCast(std.math.clamp(r.ctime_ns, std.math.minInt(i64), std.math.maxInt(i64))),
-        .inode = r.inode,
-        .cid = r.cid,
+/// Whether `look` and `enter` call the system themselves. std's calls copy the
+/// name to a buffer of 4 KB, which safe builds fill first each time: a good
+/// part of what a rescan of a million files took. Not on Android, where old
+/// versions stop a program that makes a call they don't know.
+const direct = builtin.os.tag == .linux and !builtin.abi.isAndroid();
+const linux = std.os.linux;
+
+/// Opens the folder `name` in `dir` to list it, not following a link.
+fn enter(io: std.Io, dir: std.Io.Dir, name: [:0]const u8) !std.Io.Dir {
+    if (direct) {
+        const rc = linux.openat(dir.handle, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) == .SUCCESS) return .{ .handle = @intCast(rc) };
+    }
+    return dir.openDir(io, name, .{ .iterate = true, .follow_symlinks = false });
+}
+
+/// What the file system says of `name`, not following a link.
+fn look(io: std.Io, dir: std.Io.Dir, name: [:0]const u8) !std.Io.File.Stat {
+    if (!direct) return dir.statFile(io, name, .{ .follow_symlinks = false });
+    while (true) {
+        var stx: linux.Statx = undefined;
+        const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .NLINK = true, .INO = true, .SIZE = true, .MTIME = true, .CTIME = true };
+        switch (linux.errno(linux.statx(dir.handle, name, linux.AT.NO_AUTOMOUNT | linux.AT.SYMLINK_NOFOLLOW, mask, &stx))) {
+            .SUCCESS => return std.Io.Threaded.statFromLinux(&stx),
+            .INTR => {},
+            // The rare ones (a file that just went): std has their names.
+            else => return dir.statFile(io, name, .{ .follow_symlinks = false }),
+        }
+    }
+}
+
+fn hashOf(stat: std.Io.File.Stat, size: u64) u64 {
+    const ns = struct {
+        fn of(t: std.Io.Timestamp) i64 {
+            return std.math.lossyCast(i64, t.nanoseconds);
+        }
     };
+    return file_index.statHash(size, ns.of(stat.mtime), ns.of(stat.ctime), @intCast(stat.inode));
 }
 
 fn now(io: std.Io) i96 {
@@ -658,7 +649,8 @@ test "scan: progress lists folders not reached yet, and the files done" {
     store.external = files.external();
     var scanner = Scanner.init(allocator, io, &store);
     defer scanner.deinit();
-    scanner.target = try files.prepare("share", 1);
+    const table = try files.prepare("share", share, 1);
+    defer files.release(table);
 
     // The first report: after the share's own file, before any subfolder.
     const First = struct {
@@ -679,7 +671,7 @@ test "scan: progress lists folders not reached yet, and the files done" {
     };
     var first: First = .{ .store = &store };
     scanner.progress = .{ .ctx = &first, .reportFn = First.report, .first_ns = 0, .interval_ns = 0 };
-    const done = try scanner.scan(share);
+    const done = try scanner.scan(&files, table);
     try testing.expect(first.read_partial);
 
     const loader = tree.Loader.local(&store);

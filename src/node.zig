@@ -1782,10 +1782,9 @@ test "Node.collectGarbage keeps the folders that rescans did not store again" {
         shares.rescanAll();
         try testing.expectEqual(.ran, try node.collectGarbage());
         try testing.expect(!store.has(&gone.cid));
-        var dirs = shares.scanner.dirs.valueIterator();
-        var n: usize = 0;
-        while (dirs.next()) |d| : (n += 1) try testing.expect(store.has(&d.cid));
-        try testing.expectEqual(@as(usize, 4), n);
+        const folders = &shares.files.tables.items[0].index.folders;
+        for (0..folders.len) |i| try testing.expect(store.has(&folders.at(@intCast(i)).cid));
+        try testing.expectEqual(@as(u32, 4), folders.live);
     }
 }
 

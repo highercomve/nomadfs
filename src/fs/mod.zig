@@ -45,6 +45,7 @@ pub const BackupImport = backup_import.BackupImport;
 test {
     _ = scan;
     _ = @import("scan_cache.zig");
+    _ = @import("file_index.zig");
     _ = shares;
     _ = tree;
     _ = inode_table;

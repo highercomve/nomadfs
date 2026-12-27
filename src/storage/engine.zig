@@ -65,7 +65,8 @@ pub const StorageEngine = struct {
 
     pub const External = struct {
         ctx: *anyopaque,
-        /// Caller-owned block bytes for `cid`, or null when not held.
+        /// Caller-owned block bytes, checked against `cid`, or null when not
+        /// held.
         getFn: *const fn (ctx: *anyopaque, cid: *const [32]u8, allocator: std.mem.Allocator) anyerror!?[]u8,
         hasFn: *const fn (ctx: *anyopaque, cid: *const [32]u8) bool,
     };
@@ -607,11 +608,13 @@ pub const StorageEngine = struct {
         if (cid.len != 32) return error.InvalidBlock;
         const hex_cid = std.fmt.bytesToHex(cid[0..32], .lower);
 
-        const buffer = (try self.readStored(&hex_cid, allocator)) orelse blk: {
+        const buffer = (try self.readStored(&hex_cid, allocator)) orelse {
             // Not stored here. The external source reads and hashes files of
-            // its own, so it is asked without the engine lock held.
+            // its own, so it is asked without the engine lock held, and what
+            // it returns is not hashed once more.
             const ext = self.external orelse return null;
-            break :blk (try ext.getFn(ext.ctx, cid[0..32], allocator)) orelse return null;
+            const data = (try ext.getFn(ext.ctx, cid[0..32], allocator)) orelse return null;
+            return .{ .cid = cid[0..32].*, .data = data };
         };
         errdefer allocator.free(buffer);
 

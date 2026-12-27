@@ -13,6 +13,7 @@ const storage = @import("../storage/mod.zig");
 const codec = storage.dag.codec;
 const scan = @import("scan.zig");
 const filestore = @import("filestore.zig");
+const scan_cache = @import("scan_cache.zig");
 
 pub const Share = struct {
     name: []const u8,
@@ -61,10 +62,11 @@ pub const ShareIndex = struct {
     /// their first blocks may be older than the collection cutoff. Guarded
     /// by `mutex`.
     published_since_snapshot_s: ?i64 = null,
-    /// Serializes scans (the scanner's file cache is not shared).
+    /// Serializes scans: only one thread at a time changes a share's index.
     scan_mutex: sync.Mutex = .{},
-    /// Guarded by `scan_mutex`.
-    cache_loaded: bool = false,
+    /// The scan cache all shares had until 0.8.4 is gone. Guarded by
+    /// `scan_mutex`.
+    old_cache_gone: bool = false,
     rescan_interval_ns: u64 = 30 * std.time.ns_per_s,
     /// A rescan looks at every file. A share's pause after one is at least
     /// this many times what it took, so that a share with a million files costs
@@ -160,8 +162,8 @@ pub const ShareIndex = struct {
         const owned_path = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(owned_path);
 
-        var detached: ?filestore.Filestore.Detached = null;
-        defer if (detached) |*table| table.deinit(self.allocator);
+        var detached: ?*filestore.Table = null;
+        defer if (detached) |table| table.destroy();
         {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -182,8 +184,8 @@ pub const ShareIndex = struct {
     /// Stops sharing `name`: its files are no longer served. Dir and
     /// parent blocks stay in the store.
     pub fn remove(self: *ShareIndex, name: []const u8) bool {
-        var detached: ?filestore.Filestore.Detached = null;
-        defer if (detached) |*table| table.deinit(self.allocator);
+        var detached: ?*filestore.Table = null;
+        defer if (detached) |table| table.destroy();
         self.mutex.lock();
         defer self.mutex.unlock();
         const at = self.indexOf(name);
@@ -237,6 +239,22 @@ pub const ShareIndex = struct {
             if (self.stopping.load(.acquire)) return;
             _ = self.rescanOne(n);
         }
+        if (which == .all) self.dropOldCache();
+    }
+
+    /// Every share has its own scan cache by now, made from the old one.
+    fn dropOldCache(self: *ShareIndex) void {
+        self.scan_mutex.lock();
+        defer self.scan_mutex.unlock();
+        if (self.old_cache_gone) return;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.files.tables.items.len < self.shares.items.len) return;
+            for (self.files.tables.items) |table| if (!table.cache_loaded) return;
+        }
+        self.store.root_dir.deleteFile(self.io, scan_cache.old_name) catch |err| if (err != error.FileNotFound) return;
+        self.old_cache_gone = true;
     }
 
     /// Scans one share and sets its pause. Returns how many ms went into
@@ -245,20 +263,11 @@ pub const ShareIndex = struct {
     fn rescanOne(self: *ShareIndex, name: []const u8) u64 {
         self.scan_mutex.lock();
         defer self.scan_mutex.unlock();
-        // Files read before a restart are not read again. By the first scan,
-        // not at the node's start: seconds, for a million files.
-        if (!self.cache_loaded) {
-            self.scanner.loadCache() catch |err| {
-                if (err == error.ScanCancelled) return 0; // stopping
-                std.debug.print("share: no scan cache: {any}\n", .{err});
-            };
-            self.cache_loaded = true;
-        }
         const began = sync.monotonicMillis();
-        const hashed_before = self.scanner.hash_ms;
+        const other_before = self.scanner.hash_ms + self.scanner.load_ms;
         self.scanLocked(name);
         const took: u64 = @intCast(@max(0, sync.monotonicMillis() - began));
-        const look_ms = took -| (self.scanner.hash_ms - hashed_before);
+        const look_ms = took -| (self.scanner.hash_ms + self.scanner.load_ms - other_before);
         self.mutex.lock();
         defer self.mutex.unlock();
         const at = self.indexOf(name);
@@ -276,7 +285,7 @@ pub const ShareIndex = struct {
             if (!at.found) return;
             const s = self.shares.items[at.index];
             const path = self.allocator.dupe(u8, s.path) catch return;
-            const target = self.files.prepare(name, s.generation) catch {
+            const table = self.files.prepare(name, path, s.generation) catch {
                 self.allocator.free(path);
                 return;
             };
@@ -285,20 +294,19 @@ pub const ShareIndex = struct {
                 .path = path,
                 .first = s.root == null or s.indexing,
                 .generation = s.generation,
-                .target = target,
+                .table = table,
                 .published = if (s.indexing) null else s.root,
             };
         };
         defer self.allocator.free(snap.path);
+        defer self.files.release(snap.table);
         defer {
             self.mutex.lock();
             defer self.mutex.unlock();
             self.scan_started_s = null;
         }
 
-        self.scanner.target = snap.target;
         self.scanner.published = snap.published;
-        defer self.scanner.target = null;
         var progress: ProgressCtx = .{ .index = self, .name = name, .generation = snap.generation };
         if (snap.first) self.scanner.progress = .{
             .ctx = &progress,
@@ -307,7 +315,7 @@ pub const ShareIndex = struct {
             .interval_ns = self.progress_interval_ns,
         };
         const started = std.Io.Timestamp.now(self.io, .awake);
-        const result = self.scanner.scan(snap.path) catch |err| {
+        const result = self.scanner.scan(&self.files, snap.table) catch |err| {
             if (self.stopping.load(.acquire)) return; // goes on at the next start
             std.debug.print("share '{s}': scan of {s} failed: {any}\n", .{ name, snap.path, err });
             self.mutex.lock();
@@ -329,8 +337,8 @@ pub const ShareIndex = struct {
             const ms = @divFloor(started.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds, std.time.ns_per_ms);
             std.debug.print("share '{s}': indexed {d} files ({d} MiB) in {d} ms\n", .{ name, result.files, result.size >> 20, ms });
             if (self.files.stats(name)) |st| std.debug.print(
-                "share '{s}': {d} chunks ({d} slots), {d} in several files ({d} slots)\n",
-                .{ name, st.chunks, st.chunk_slots, st.duplicates, st.duplicate_slots },
+                "share '{s}': {d} folders, {d} chunks\n",
+                .{ name, st.folders, st.chunks },
             );
         }
         self.publishRootLocked(share, result.root);
@@ -567,6 +575,13 @@ test "shares: a slow share does not hold up the others" {
     try testing.expectEqual(@as(u64, 1), index.shares.items[0].files);
 }
 
+/// The dir block the last scan built for the folder at `path`, of the first share.
+fn dirCid(index: *ShareIndex, path: []const u8) ?codec.Cid {
+    const ix = &index.files.tables.items[0].index;
+    const folder = ix.folders.at(ix.folderAt(ix.below(path).?) orelse return null);
+    return if (folder.stamp == 0) null else folder.cid;
+}
+
 test "shares: a rescan writes only the dir blocks that changed" {
     const testing = std.testing;
     const allocator = testing.allocator;
@@ -595,7 +610,7 @@ test "shares: a rescan writes only the dir blocks that changed" {
         fn take(ix: *ShareIndex, t: anytype, parent: []const u8, sub: []const u8) !bool {
             var buf: [std.fs.max_path_bytes]u8 = undefined;
             const path = if (sub.len == 0) parent else try std.fmt.bufPrint(&buf, "{s}/{s}", .{ parent, sub });
-            const hex = std.fmt.bytesToHex(ix.scanner.dirs.get(path).?.cid, .lower);
+            const hex = std.fmt.bytesToHex(dirCid(ix, path).?, .lower);
             var name: [80]u8 = undefined;
             t.dir.deleteFile(testing.io, try std.fmt.bufPrint(&name, "blocks/{s}", .{hex})) catch return false;
             return true;
@@ -669,10 +684,9 @@ test "shares: folders in one that a scan had to skip are stored again" {
     try Block.drop(tmp);
     // With room again, all of it is back: the published tree is whole.
     index.rescanAll();
-    try testing.expect(index.scanner.dirs.contains(outer) and index.scanner.dirs.contains(inner));
     for ([_][]const u8{ outer, inner }) |path| {
         var name: [80]u8 = undefined;
-        const hex = std.fmt.bytesToHex(index.scanner.dirs.get(path).?.cid, .lower);
+        const hex = std.fmt.bytesToHex(dirCid(index, path).?, .lower);
         try tmp.dir.access(io, try std.fmt.bufPrint(&name, "blocks/{s}", .{hex}), .{});
     }
 }
@@ -762,7 +776,7 @@ test "shares: a new folder that could not be stored is stored by the next scan" 
     const new = try std.fs.path.join(allocator, &.{ docs, "new" });
     defer allocator.free(new);
     var name: [80]u8 = undefined;
-    const hex = std.fmt.bytesToHex(index.scanner.dirs.get(new).?.cid, .lower);
+    const hex = std.fmt.bytesToHex(dirCid(index, new).?, .lower);
     try tmp.dir.access(io, try std.fmt.bufPrint(&name, "blocks/{s}", .{hex}), .{});
 }
 
@@ -968,10 +982,11 @@ test "shares: incremental rescans reuse, replace and retire leaves" {
     try expectSharedLeaf(&index.files, &alpha, "alpha");
     try expectSharedLeaf(&index.files, &beta, "beta!");
     try expectSharedLeaf(&index.files, &shared, sample[1 .. 1 + cut]);
-    const mutations = index.files.tables.get("media").?.mutations;
-    try testing.expectEqual(@as(u64, 4), mutations);
+    const table = index.files.tables.items[0];
+    const revision = index.files.guard.revision;
+    try testing.expectEqual(@as(u32, 3), table.index.chunkCount());
     index.rescanAll();
-    try testing.expectEqual(mutations, index.files.tables.get("media").?.mutations);
+    try testing.expectEqual(revision, index.files.guard.revision);
     try testing.expectEqual(@as(u64, 2), index.scanner.files_hashed);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "media/a.bin", .data = "changed" });
@@ -988,13 +1003,11 @@ test "shares: incremental rescans reuse, replace and retire leaves" {
     index.rescanAll();
     try testing.expect(!index.files.has(&beta));
     try expectSharedLeaf(&index.files, &shared, sample[1 .. 1 + cut]);
-    // Check read visibility above before forcing physical reclamation.
-    (try index.files.prepare("media", index.shares.items[0].generation)).forceSweep();
-    try testing.expectEqual(@as(u32, 2), index.files.tables.get("media").?.refs.count());
-    try testing.expectEqual(@as(u32, 0), index.files.tables.get("media").?.copies.count());
+    try testing.expectEqual(@as(u32, 2), table.index.chunkCount());
+    try testing.expectEqual(@as(u32, 0), table.index.chunks.live);
 
     try testing.expect(index.remove("media"));
-    try testing.expectEqual(@as(u32, 0), index.files.tables.count());
+    try testing.expectEqual(@as(usize, 0), index.files.tables.items.len);
     try testing.expect(!index.files.has(&shared));
     try testing.expect(!index.files.has(&changed));
 }
@@ -1102,7 +1115,7 @@ test "shares: a first scan lists its progress, and every file reads back" {
     try index.add("media", media);
 
     // Reports and the final root all use the same table.
-    try testing.expectEqual(@as(u32, 1), index.files.tables.count());
+    try testing.expectEqual(@as(usize, 1), index.files.tables.items.len);
     const snap = try index.snapshot(allocator);
     defer ShareIndex.freeSnapshot(allocator, snap);
     try testing.expectEqual(@as(u64, 3), snap[0].files);
@@ -1159,9 +1172,9 @@ test "shares: a restart reuses the scan cache instead of re-reading files" {
     const index = try ShareIndex.create(allocator, io, &store);
     defer index.destroy();
     // Loaded by the first scan, not at the node's start.
-    try testing.expectEqual(@as(u32, 0), index.scanner.remembered.count());
+    try testing.expectEqual(@as(usize, 0), index.files.tables.items.len);
     try index.add("docs", docs);
-    try testing.expectEqual(@as(u32, 2), index.scanner.remembered.count());
+    try testing.expectEqual(@as(u32, 2), index.files.tables.items[0].index.files.live);
     try testing.expectEqual(@as(u64, 0), index.scanner.files_hashed);
     const snap = try index.snapshot(allocator);
     defer ShareIndex.freeSnapshot(allocator, snap);
@@ -1277,10 +1290,97 @@ test "shares: re-add mid-scan does not install stale result" {
     try testing.expect(gen1 != gen0);
     try testing.expectEqualStrings(new_path, index.shares.items[0].path);
     try testing.expectEqual(null, index.shares.items[0].root);
-    try testing.expectEqual(@as(u32, 0), index.files.tables.count());
+    try testing.expectEqual(@as(usize, 0), index.files.tables.items.len);
     try testing.expect(!index.files.has(&old));
 
     index.rescanAll();
     try expectSharedLeaf(&index.files, &new, "new");
     try testing.expect(!index.files.has(&old));
+}
+
+test "shares: a folder shared twice, or inside another, is read once" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "docs/in/deep");
+    try tmp.dir.createDirPath(io, "blocks");
+    var big: [3 << 20]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(19);
+    prng.random().bytes(&big);
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/in/deep/big.bin", .data = &big });
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/in/small.txt", .data = "small" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/empty.txt", .data = "" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const blocks = try std.fs.path.join(allocator, &.{ base, "blocks" });
+    defer allocator.free(blocks);
+    const docs = try std.fs.path.join(allocator, &.{ base, "docs" });
+    defer allocator.free(docs);
+    const in = try std.fs.path.join(allocator, &.{ docs, "in" });
+    defer allocator.free(in);
+    var store = try storage.engine.StorageEngine.init(allocator, blocks);
+    defer store.deinit();
+    const small = storage.block.Block.new("\x00small").cid;
+    {
+        const index = try ShareIndex.create(allocator, io, &store);
+        defer index.destroy();
+        try index.add("docs", docs);
+        try testing.expectEqual(@as(u64, 3), index.scanner.files_hashed);
+        try index.add("in", in);
+        try index.add("again", docs);
+        try testing.expectEqual(@as(u64, 3), index.scanner.files_hashed);
+        // The last one that has it serves it.
+        try testing.expect(index.remove("docs") and index.remove("in"));
+        try expectSharedLeaf(&index.files, &small, "small");
+        const roots = index.shares.items[0].root.?;
+        const tree = @import("tree.zig");
+        const loader = tree.Loader.local(&store);
+        const file = try tree.resolve(allocator, loader, roots, "in/deep/big.bin");
+        const out = try allocator.alloc(u8, big.len);
+        defer allocator.free(out);
+        try testing.expectEqual(big.len, try tree.readAt(allocator, loader, file.cid, 0, out));
+        try testing.expectEqualSlices(u8, &big, out);
+        try testing.expect(index.remove("again"));
+        try testing.expect(!index.files.has(&small));
+        // Shared anew under another name: the scan cache is still there.
+        try index.add("renamed", docs);
+        try testing.expectEqual(@as(u64, 3), index.scanner.files_hashed);
+    }
+}
+
+test "shares: a share's index is freed when it is removed, also in the middle of a scan" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "docs");
+    try tmp.dir.createDirPath(io, "blocks");
+    for (0..50) |i| {
+        var name: [20]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "docs/{d}", .{i}), .data = "x" });
+    }
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const blocks = try std.fs.path.join(allocator, &.{ base, "blocks" });
+    defer allocator.free(blocks);
+    const docs = try std.fs.path.join(allocator, &.{ base, "docs" });
+    defer allocator.free(docs);
+    var store = try storage.engine.StorageEngine.init(allocator, blocks);
+    defer store.deinit();
+    const index = try ShareIndex.create(allocator, io, &store);
+    defer index.destroy();
+    const Remove = struct {
+        fn report(ctx: *anyopaque, _: scan.Result) !void {
+            const ix: *ShareIndex = @ptrCast(@alignCast(ctx));
+            _ = ix.remove("docs");
+        }
+    };
+    try index.add("docs", docs);
+    index.scanner.progress = .{ .ctx = index, .reportFn = Remove.report, .first_ns = 0, .interval_ns = 0 };
+    index.rescanAll(); // the testing allocator tells of anything kept or freed twice
+    try testing.expectEqual(@as(usize, 0), index.files.tables.items.len);
+    try testing.expectEqual(@as(usize, 0), index.shares.items.len);
 }

@@ -32,6 +32,9 @@ before 1.0, a minor version may break compatibility.
   still answers right away. A phone that vanishes meanwhile shows as offline after up to 2.5 minutes.
   Changes in the swarm folder made on another device still reach it at once.
 - Sharing a folder in the app answers at once; its files are listed when they have been looked at.
+- The index of a shared folder takes about a seventh of the memory it did, and looking whether anything
+  changed about half the CPU: with 300,000 files, 37 MB instead of 270 MB. Its scan cache on disk is a
+  third of the size; the old one is taken over, nothing is hashed again.
 - Background threads sleep until there is something to do instead of looking several times a second.
 - The app no longer waits for a file being added, a sync or a large folder change before it answers
   anything else.
@@ -46,6 +49,7 @@ before 1.0, a minor version may break compatibility.
   as long as that takes: its index was thrown away once it passed 64 MB.
 - A shared folder or a large file in it could not be opened from other devices after a scan that failed
   (a full disk), until it changed or the node restarted. The files themselves were never touched.
+- The memory of a folder that is no longer shared was only given back at the next start.
 - Stopping or restarting the node no longer waits for a shared folder's scan to finish. Until it did,
   the app looked online and the device was unreachable.
 
