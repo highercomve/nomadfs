@@ -37,6 +37,8 @@ const chunk_bit: u32 = 1 << 31;
 /// Under zigward's biggest small class, its 8 check bytes included.
 const page_bytes = 32 * 1024 - 64;
 const batch = 1024;
+/// So that a page more still leaves chunk_bit free.
+const max_records = chunk_bit - page_bytes;
 
 pub const Folder = struct {
     cid: Cid = undefined,
@@ -111,6 +113,7 @@ fn Pool(comptime T: type) type {
         /// After this, `n` calls of `take` cannot fail.
         fn reserve(self: *Self, a: Allocator, n: usize) !void {
             const want = self.live + n;
+            if (want >= max_records) return error.TooManyFiles;
             while (self.pages.items.len * per_page < want) {
                 try self.pages.ensureUnusedCapacity(a, 1);
                 const p = try a.create(Page);
@@ -206,6 +209,7 @@ const Heads = struct {
     /// One more bucket, split off an old one. Out of memory only makes the
     /// chains longer. `view` has hashOf(id) and next(id).
     fn grow(self: *Heads, a: Allocator, view: anytype) void {
+        if (self.len == 1 << 31) return;
         if (self.len / per_page == self.pages.items.len) {
             self.pages.ensureUnusedCapacity(a, 1) catch return;
             self.pages.appendAssumeCapacity(a.create(Page) catch return);
@@ -227,7 +231,7 @@ const Heads = struct {
     }
     fn insert(self: *Heads, a: Allocator, view: anytype, id: u32) void {
         self.count += 1;
-        for (0..2) |_| if (self.count * @TypeOf(view).buckets_each > self.len) self.grow(a, view);
+        for (0..2) |_| if (@as(u64, self.count) * @TypeOf(view).buckets_each > self.len) self.grow(a, view);
         const head = self.of(view.hashOf(id));
         view.next(id).* = head.*;
         head.* = id;
@@ -385,9 +389,9 @@ pub const FileIndex = struct {
     }
 
     fn checkLeaves(leaves: []const Leaf) !void {
-        if (leaves.len == 0) return;
-        const last = leaves[leaves.len - 1];
-        if (last.offset > std.math.maxInt(@FieldType(Chunk.At, "offset")) or leaves.len >= chunk_bit) return error.FileTooBig;
+        for (leaves) |l| {
+            if (l.offset > std.math.maxInt(@FieldType(Chunk.At, "offset")) or l.len > std.math.maxInt(@FieldType(Chunk.At, "len"))) return error.FileTooBig;
+        }
     }
 
     /// Whether the file is its own only chunk.
@@ -513,17 +517,26 @@ pub const FileIndex = struct {
 
     pub const Location = struct { path: []const u8, offset: u64, len: u32 };
 
-    /// The `skip`th location of `cid`, its path in `buf`. Caller holds the lock.
-    pub fn locate(ix: *const FileIndex, cid: *const Cid, skip: usize, buf: []u8) ?Location {
-        const v = CidView{ .ix = ix };
-        var id = v.find(cid[0..16]);
-        for (0..skip) |_| if (id != none) {
-            id = v.same(id).*;
-        };
-        if (id == none) return null;
-        if (id & chunk_bit == 0) return .{ .path = ix.pathOf(id, buf) orelse return null, .offset = 0, .len = ix.files.at(id).leaves };
-        const c = ix.chunks.at(id ^ chunk_bit);
+    /// Where to start with the places that have `cid`: a number for `nextPlace` and
+    /// `locate`, good while the guard's revision stays. `none`: nowhere.
+    /// Caller holds the lock, for these three.
+    pub fn firstPlace(ix: *const FileIndex, cid: *const Cid) u32 {
+        return (CidView{ .ix = ix }).find(cid[0..16]);
+    }
+    pub fn nextPlace(ix: *const FileIndex, at: u32) u32 {
+        return (CidView{ .ix = ix }).same(at).*;
+    }
+    /// The place itself, its path in `buf`; null when that is too short.
+    pub fn locate(ix: *const FileIndex, at: u32, buf: []u8) ?Location {
+        if (at & chunk_bit == 0) return .{ .path = ix.pathOf(at, buf) orelse return null, .offset = 0, .len = ix.files.at(at).leaves };
+        const c = ix.chunks.at(at ^ chunk_bit);
         return .{ .path = ix.pathOf(c.file, buf) orelse return null, .offset = c.at.offset, .len = c.at.len };
+    }
+
+    /// The file's length if it is its own only chunk, else 0.
+    pub fn wholeLen(ix: *const FileIndex, id: u32) u32 {
+        const leaves = ix.files.at(id).leaves;
+        return if (leaves & chunk_bit == 0) leaves else 0;
     }
     /// Written from the end of `buf` backwards; null when it is too short.
     fn pathOf(ix: *const FileIndex, file: u32, buf: []u8) ?[]const u8 {
@@ -587,14 +600,14 @@ pub const FileIndex = struct {
     }
 
     /// Ends a scan: what it did not see goes, and what is in a folder it left
-    /// out (unstamp). `dropped.drop(ix, folder, name)` is told of each file.
+    /// out (unstamp). `dropped.drop(ix, id)` is told of each file.
     pub fn forgetUnseen(ix: *FileIndex, generation: u32, dropped: anytype) void {
         for (0..ix.files.len) |i| {
             const id: u32 = @intCast(i);
             const f = ix.files.at(id);
             if (f.name == none) continue;
             if (f.seen == generation and ix.folders.at(f.folder).stamp == generation) continue;
-            dropped.drop(ix, f.folder, ix.files.nameOf(id));
+            dropped.drop(ix, id);
             ix.removeFile(id);
         }
         for (1..ix.folders.len) |i| {
@@ -609,11 +622,12 @@ pub const FileIndex = struct {
         if (ix.sparse()) ix.rebuild() catch {};
     }
 
-    /// The folder and what is below it hang from no published tree.
-    pub fn unstamp(ix: *FileIndex, top: u32) void {
+    /// Takes back the stamps this scan gave below `top`, a folder it leaves
+    /// out after all: they hang from no published tree.
+    pub fn unstamp(ix: *FileIndex, top: u32, generation: u32) void {
         for (0..ix.folders.len) |i| {
             var up: u32 = @intCast(i);
-            if (!ix.folders.isLive(up)) continue;
+            if (!ix.folders.isLive(up) or ix.folders.at(up).stamp != generation) continue;
             while (up != none and up != top) up = ix.folders.at(up).parent;
             if (up == top) ix.folders.at(@intCast(i)).stamp = 0;
         }
@@ -689,7 +703,7 @@ fn cidOf(n: u64) Cid {
 }
 const Drop = struct {
     n: usize = 0,
-    pub fn drop(self: *Drop, _: *const FileIndex, _: u32, _: []const u8) void {
+    pub fn drop(self: *Drop, _: *const FileIndex, _: u32) void {
         self.n += 1;
     }
 };
@@ -712,7 +726,10 @@ fn check(ix: *FileIndex, model: *const Model, a: std.mem.Allocator) !void {
             seen.deinit(a);
         }
         var got: usize = 0;
-        while (ix.locate(&cid, got, &buf)) |at| : (got += 1) {
+        var place = ix.firstPlace(&cid);
+        while (place != none) : (place = ix.nextPlace(place)) {
+            const at = ix.locate(place, &buf).?;
+            got += 1;
             const f = model.get(at.path) orelse return error.WrongPath;
             const i: usize = @intCast(at.offset / 1000);
             try testing.expect(i < f.n and f.cids[i] == n);
@@ -783,7 +800,7 @@ fn run(seed: u64, a: std.mem.Allocator, failing: ?*std.testing.FailingAllocator)
         }
         try check(&ix, &model, ga);
         if (r.uintLessThan(u32, 3) == 0) { // the scan ends: the unseen go
-            if (r.boolean()) if (ix.findFolder(ix.findFolder(0, "top") orelse 0, "d1")) |d| ix.unstamp(d);
+            if (r.boolean()) if (ix.findFolder(ix.findFolder(0, "top") orelse 0, "d1")) |d| ix.unstamp(d, gen);
             const folders = ix.folders.live;
             var d: Drop = .{};
             var i: usize = 0;
@@ -851,7 +868,7 @@ test "file index: pages, names and heads come back after a share shrinks" {
     try testing.expect(ix.files.pages.items.len * 20 < pages);
     try testing.expect(ix.by_cid.len <= 2 * 600);
     var buf: [100]u8 = undefined;
-    try testing.expectEqualStrings("/r/n50", ix.locate(&cidOf(50), 0, &buf).?.path);
+    try testing.expectEqualStrings("/r/n50", ix.locate(ix.firstPlace(&cidOf(50)), &buf).?.path);
 }
 test "file index: readers always find a file that stays, while others change and it is rebuilt" {
     var guard: Guard = .{};
@@ -874,8 +891,8 @@ test "file index: readers always find a file that stays, while others change and
                 const cid = cidOf(n);
                 g.mutex.lock();
                 var found = false;
-                var k: usize = 0;
-                while (p.locate(&cid, k, &buf)) |at| : (k += 1) found = found or std.mem.eql(u8, at.path, want);
+                var k = p.firstPlace(&cid);
+                while (k != none) : (k = p.nextPlace(k)) found = found or std.mem.eql(u8, p.locate(k, &buf).?.path, want);
                 g.mutex.unlock();
                 if (!found) _ = bad.fetchAdd(1, .monotonic);
                 _ = reads.fetchAdd(1, .monotonic);
@@ -923,7 +940,7 @@ test "file index: a file of one chunk many times over survives a rebuild" {
     try testing.expectEqual(@as(u32, 1), ix.chunks.live);
     try ix.rebuild();
     var buf: [40]u8 = undefined;
-    try testing.expectEqualStrings("/r/image", ix.locate(&cidOf(1), 0, &buf).?.path);
+    try testing.expectEqualStrings("/r/image", ix.locate(ix.firstPlace(&cidOf(1)), &buf).?.path);
     try testing.expect(!ix.has(&cidOf(2)));
 }
 
@@ -946,8 +963,8 @@ test "file index: paths, and what is refused" {
     const long: [255]u8 = @splat('n');
     const id = try ix.setFile(deep, &long, 1, &c, 1, &.{.{ .cid = c, .offset = 0, .len = 5 }});
     var buf: [262]u8 = undefined;
-    try testing.expectEqualStrings("/r/a/b/" ++ long, ix.locate(&c, 0, &buf).?.path);
-    try testing.expectEqual(null, ix.locate(&c, 0, buf[0..261]));
+    try testing.expectEqualStrings("/r/a/b/" ++ long, ix.locate(ix.firstPlace(&c), &buf).?.path);
+    try testing.expectEqual(null, ix.locate(ix.firstPlace(&c), buf[0..261]));
     // Past what a chunk record holds: refused, and what was there stays.
     const two = [_]Leaf{ .{ .cid = cidOf(2), .offset = 0, .len = 5 }, .{ .cid = cidOf(4), .offset = 9 << 40, .len = 5 } };
     try testing.expectError(error.FileTooBig, ix.setFile(deep, &long, 2, &cidOf(5), 1, &two));

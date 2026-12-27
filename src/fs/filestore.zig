@@ -23,7 +23,10 @@ pub const Leaf = file_index.Leaf;
 pub const Table = struct {
     allocator: std.mem.Allocator,
     name: []const u8,
-    /// The folder, without a separator at its end.
+    /// The folder, as it is opened.
+    path: []const u8,
+    /// The same without a separator at its end ("C:" for a whole drive):
+    /// what paths in it are made from. Part of `path`.
     root: []const u8,
     /// Of the Share it was made for (shares.zig).
     generation: u64,
@@ -32,7 +35,6 @@ pub const Table = struct {
     // Only the scanner's thread touches these.
     /// Null: not opened yet, or another share of the same folder has it.
     cache: ?ScanCache = null,
-    cache_loaded: bool = false,
     /// Its last scan's number; see scan.zig. 0 stands for "no scan".
     scans: u32 = 0,
 
@@ -46,11 +48,12 @@ pub const Table = struct {
         errdefer allocator.destroy(self);
         const owned = try allocator.dupe(u8, name);
         errdefer allocator.free(owned);
+        const folder = try allocator.dupe(u8, path);
+        errdefer allocator.free(folder);
         var end = path.len;
         while (end > 0 and std.fs.path.isSep(path[end - 1])) end -= 1;
-        const root = try allocator.dupe(u8, path[0..end]);
-        errdefer allocator.free(root);
-        self.* = .{ .allocator = allocator, .name = owned, .root = root, .generation = generation, .index = try .init(allocator, guard, root) };
+        const root = folder[0..end];
+        self.* = .{ .allocator = allocator, .name = owned, .path = folder, .root = root, .generation = generation, .index = try .init(allocator, guard, root) };
         return self;
     }
 
@@ -59,7 +62,7 @@ pub const Table = struct {
     pub fn destroy(self: *Table) void {
         if (self.cache) |*c| c.close();
         self.index.deinit();
-        self.allocator.free(self.root);
+        self.allocator.free(self.path);
         self.allocator.free(self.name);
         self.allocator.destroy(self);
     }
@@ -151,18 +154,22 @@ pub const Filestore = struct {
         return found;
     }
 
-    /// The root CID another share has for the file at `path`, if the file is
-    /// still as it was (file_index.statHash). For the scanner's thread, the
-    /// only one that changes files; the lock keeps the tables.
-    pub fn elsewhere(self: *Filestore, table: *const Table, path: []const u8, stat: u64) ?Cid {
+    pub const Known = struct { cid: Cid, whole_len: u32 };
+
+    /// What another share has of the file at `path` (its CID, and FileIndex.
+    /// wholeLen), if the file is still as it was (file_index.statHash). For
+    /// the scanner's thread, the only one that changes files; the lock keeps
+    /// the tables.
+    pub fn elsewhere(self: *Filestore, table: *const Table, path: []const u8, stat: u64) ?Known {
         self.guard.mutex.lock();
         defer self.guard.mutex.unlock();
         for (self.tables.items) |other| {
             if (other == table) continue;
             const inside = other.index.below(path) orelse continue;
             const folder = other.index.folderAt(std.fs.path.dirname(inside) orelse "") orelse continue;
-            const file = other.index.files.at(other.index.findFile(folder, std.fs.path.basename(inside)) orelse continue);
-            if (file.stat == stat) return file.cid;
+            const id = other.index.findFile(folder, std.fs.path.basename(inside)) orelse continue;
+            const file = other.index.files.at(id);
+            if (file.stat == stat) return .{ .cid = file.cid, .whole_len = other.index.wholeLen(id) };
         }
         return null;
     }
@@ -179,7 +186,8 @@ pub const Filestore = struct {
 
     const Cursor = struct {
         table: usize = 0,
-        location: usize = 0,
+        /// In that table, the place to look at next; null: its first.
+        place: ?u32 = null,
         revision: ?u64 = null,
         restarts: u8 = 0,
 
@@ -200,13 +208,16 @@ pub const Filestore = struct {
         cursor.revision = self.guard.revision;
         while (cursor.table < self.tables.items.len) {
             const index = &self.tables.items[cursor.table].index;
-            while (index.locate(cid, cursor.location, &out.path_buf)) |at| {
-                cursor.location += 1;
+            while (true) {
+                const place = cursor.place orelse index.firstPlace(cid);
+                if (place == file_index.none) break;
+                cursor.place = index.nextPlace(place);
+                const at = index.locate(place, &out.path_buf) orelse continue; // too long to open
                 if (attempted) |tried| if (tried.contains(at)) continue;
                 out.at = at;
                 return true;
             }
-            cursor.location = 0;
+            cursor.place = null;
             cursor.table += 1;
         }
         return false;
@@ -366,7 +377,7 @@ fn setFile(table: *Table, name: []const u8, cid: Cid, len: u32, seen: u32) !void
 
 fn forgetUnseen(table: *Table, seen: u32) void {
     const Ignore = struct {
-        pub fn drop(_: @This(), _: *const FileIndex, _: u32, _: []const u8) void {}
+        pub fn drop(_: @This(), _: *const FileIndex, _: u32) void {}
     };
     table.index.folders.at(0).stamp = seen;
     table.index.forgetUnseen(seen, Ignore{});
@@ -489,6 +500,27 @@ test "filestore: get skips attempted locations after a share went" {
     for ([_][]const u8{ "/x", "/same", "/y" }, reader.paths[0..3]) |want, *got| {
         try testing.expectEqualStrings(want, std.mem.sliceTo(got, 0));
     }
+}
+
+test "filestore: a copy whose path is too long to open does not hide the others" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok", .data = "chunk" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var store = Filestore.init(testing.allocator, io);
+    defer store.deinit();
+    const table = try store.prepare("share", base, 1);
+    defer store.release(table);
+    const cid = storage.block.Block.new("\x00chunk").cid;
+    const leaf = [_]Leaf{.{ .cid = cid, .offset = 0, .len = 5 }};
+    var folder: u32 = 0;
+    const long: [255]u8 = @splat('d');
+    for (0..std.fs.max_path_bytes / 255 + 1) |_| folder = try table.index.addFolder(folder, &long);
+    _ = try table.index.setFile(folder, "deep", 1, &cid, 1, &leaf);
+    try setFile(table, "ok", cid, 5, 1);
+    try expectLeaf(&store, &cid, "\x00chunk");
 }
 
 test "filestore: shares with the same chunk both serve it" {

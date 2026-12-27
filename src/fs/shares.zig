@@ -247,12 +247,11 @@ pub const ShareIndex = struct {
         self.scan_mutex.lock();
         defer self.scan_mutex.unlock();
         if (self.old_cache_gone) return;
-        {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            if (self.files.tables.items.len < self.shares.items.len) return;
-            for (self.files.tables.items) |table| if (!table.cache_loaded) return;
-        }
+        // To the end: a share added meanwhile may need it.
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.shares.items.len == 0 or self.files.tables.items.len < self.shares.items.len) return;
+        for (self.files.tables.items) |table| if (table.cache == null and self.files.overlap(table) != .same_cache) return;
         self.store.root_dir.deleteFile(self.io, scan_cache.old_name) catch |err| if (err != error.FileNotFound) return;
         self.old_cache_gone = true;
     }
@@ -1331,8 +1330,12 @@ test "shares: a folder shared twice, or inside another, is read once" {
         try index.add("in", in);
         try index.add("again", docs);
         try testing.expectEqual(@as(u64, 3), index.scanner.files_hashed);
-        // The last one that has it serves it.
+        // The last one that has it serves it, and takes over the scan cache:
+        // what changes from now on is known after a restart.
         try testing.expect(index.remove("docs") and index.remove("in"));
+        try tmp.dir.writeFile(io, .{ .sub_path = "docs/later.txt", .data = "later" });
+        index.rescanAll();
+        try testing.expectEqual(@as(u64, 4), index.scanner.files_hashed);
         try expectSharedLeaf(&index.files, &small, "small");
         const roots = index.shares.items[0].root.?;
         const tree = @import("tree.zig");
@@ -1346,7 +1349,7 @@ test "shares: a folder shared twice, or inside another, is read once" {
         try testing.expect(!index.files.has(&small));
         // Shared anew under another name: the scan cache is still there.
         try index.add("renamed", docs);
-        try testing.expectEqual(@as(u64, 3), index.scanner.files_hashed);
+        try testing.expectEqual(@as(u64, 4), index.scanner.files_hashed);
     }
 }
 
@@ -1383,4 +1386,56 @@ test "shares: a share's index is freed when it is removed, also in the middle of
     index.rescanAll(); // the testing allocator tells of anything kept or freed twice
     try testing.expectEqual(@as(usize, 0), index.files.tables.items.len);
     try testing.expectEqual(@as(usize, 0), index.shares.items.len);
+}
+
+test "shares: what a collection took while a folder was not shared is stored again" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const tree = @import("tree.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "docs");
+    try tmp.dir.createDirPath(io, "blocks");
+    // Several chunks, yet no bigger than one can be.
+    var medium: [900 << 10]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(23);
+    prng.random().bytes(&medium);
+    try testing.expect(storage.chunker.cut(storage.dag.builder.chunk_params, &medium) < medium.len);
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/medium.bin", .data = &medium });
+    // One chunk, though big enough for several.
+    const zeros: [200 << 10]u8 = @splat(0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/whole.bin", .data = &zeros });
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/empty", .data = "" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const blocks = try std.fs.path.join(allocator, &.{ base, "blocks" });
+    defer allocator.free(blocks);
+    const docs = try std.fs.path.join(allocator, &.{ base, "docs" });
+    defer allocator.free(docs);
+    var store = try storage.engine.StorageEngine.init(allocator, blocks);
+    defer store.deinit();
+    const index = try ShareIndex.create(allocator, io, &store);
+    defer index.destroy();
+    try index.add("docs", docs);
+    const whole = index.files.tables.items[0].index;
+    try testing.expectEqual(@as(u32, zeros.len), whole.wholeLen(whole.findFile(0, "whole.bin").?));
+    try testing.expect(index.remove("docs"));
+    var dir = try tmp.dir.openDir(io, "blocks", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |e| if (e.name.len == 64) try dir.deleteFile(io, e.name);
+
+    try index.add("docs", docs);
+    // The first three times, then the two that needed a stored block.
+    try testing.expectEqual(@as(u64, 5), index.scanner.files_hashed);
+    const loader = tree.Loader.local(&store);
+    const root = index.shares.items[0].root.?;
+    const out = try allocator.alloc(u8, medium.len + 1);
+    defer allocator.free(out);
+    for ([_][]const u8{ "medium.bin", "whole.bin", "empty" }, [_][]const u8{ &medium, &zeros, "" }) |name, want| {
+        const file = try tree.resolve(allocator, loader, root, name);
+        try testing.expect(store.has(&file.cid));
+        try testing.expectEqualSlices(u8, want, out[0..try tree.readAt(allocator, loader, file.cid, 0, out)]);
+    }
 }
