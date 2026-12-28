@@ -5,6 +5,11 @@ before 1.0, a minor version may break compatibility.
 
 ## Unreleased
 
+## 0.8.7 - 2026-12-28
+
+Devices on 0.4.0 and later work together. The app stops at more kinds of memory mistakes instead of
+running on with damaged memory.
+
 ### Changed
 
 - Uses zigward 0.2.0 and Oriel 0.22.3, which brings the same zigward to the app: before, the app had
