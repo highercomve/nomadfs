@@ -3,6 +3,14 @@
 All notable changes to NomadFS. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0, a minor version may break compatibility.
 
+## Unreleased
+
+### Changed
+
+- Uses zigward 0.2.0 and Oriel 0.22.3, which brings the same zigward to the app: before, the app had
+  0.1.1. It now also stops at two threads freeing the same memory and at writes to larger blocks
+  after they were freed.
+
 ## 0.8.6 - 2026-12-28
 
 Devices on 0.4.0 and later work together. Big shared files take less than half the memory, and a

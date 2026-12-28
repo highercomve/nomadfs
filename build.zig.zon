@@ -34,21 +34,21 @@
     .dependencies = .{
         // `zig build atlas`: code map, duplication and layer checks.
         .zigatlas = .{
-            .url = "git+https://github.com/highercomve/zigatlas.git?ref=v0.1.0#cdc7a116886946fb399bb3937497eb7519d5927f",
-            .hash = "zigatlas-0.1.0-zbV5qzaiAgCJtloEGjUzhQbkQPCetuwYa1Cc-MvrgGlH",
+            .url = "git+https://github.com/highercomve/zigatlas?ref=v0.2.0#0760ca2051f0ffb5f72b80e9f9eb31fee2aa7976",
+            .hash = "zigatlas-0.2.0-zbV5q4jBAwDLacL9KRwXUZLt5hYwVGe1SnSyC03aFpxk",
         },
         // The heap (src/heap.zig). The app builds the core with the zigward
         // Oriel brings instead, so its process has one.
         .zigward = .{
-            .url = "git+https://github.com/highercomve/zigward?ref=v0.1.5#92ace0998b4eb6feb76036f8c908032b1183a978",
-            .hash = "zigward-0.1.5-IGAKLfx6AgAqpisJapaGhI8SziXijkyuqlXMBjJriiBF",
+            .url = "git+https://github.com/highercomve/zigward?ref=v0.2.0#fdde150fdbfce3162a248fc32a4932b513649895",
+            .hash = "zigward-0.2.0-IGAKLQSdAgBfpP6cDCWxlc2wQvMp1X6C4pkOKqcRQLpV",
         },
         // `nomadfs --upgrade`: Oriel's self-updater engine (its
         // `oriel_updater` module only). zig build --fork=../oriel builds
         // against a local checkout.
         .oriel = .{
-            .url = "https://github.com/highercomve/Oriel/archive/refs/tags/v0.22.2.tar.gz",
-            .hash = "oriel-0.22.2-K1NO5eSNBgF9qD6NHQQpzo3lBefudELkBx-sBoFvTL-N",
+            .url = "https://github.com/highercomve/Oriel/archive/refs/tags/v0.22.3.tar.gz",
+            .hash = "oriel-0.22.3-K1NO5RiRBgGSGmj7bzu3X2vg_slbvgFdECRiFRkKOQXp",
         },
         // See `zig fetch --save <url>` for a command-line interface for adding dependencies.
         //.example = .{
