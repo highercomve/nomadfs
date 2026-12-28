@@ -3,6 +3,29 @@
 All notable changes to NomadFS. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0, a minor version may break compatibility.
 
+## 0.8.6 - 2026-12-28
+
+Devices on 0.4.0 and later work together. Big shared files take less than half the memory, and a
+file opened right after the app comes back waits for its device instead of failing.
+
+### Changed
+
+- The index of big shared files takes less than half the memory: a node sharing 1.4 TB of video went
+  from 259 MB to 123 MB. Nothing changes on disk or between devices.
+
+### Fixed
+
+- Opening a file just after the app started, came back from the background or changed networks could
+  fail at once, and its device was then not tried again for 30 seconds. For the first 10 seconds the
+  app now keeps trying, and opening a file waits for its device.
+- Linux: installing or updating with `install.sh` while the app was open crashed the app as it closed.
+- Linux: the AppImage could crash and leave a dead mount behind when the system stopped it, with
+  `systemctl stop` for example. It now closes cleanly, for 2 to 4 MB more memory.
+
+### Added
+
+- A preview that fails to load has a **Try again** button.
+
 ## 0.8.5 - 2026-12-27
 
 Devices on 0.4.0 and later work together. Your devices find each other again in about a second,
