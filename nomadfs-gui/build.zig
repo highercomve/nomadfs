@@ -162,6 +162,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     test_step.dependOn(&b.addRunArtifact(rules_test).step);
+    const appimage_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/appimage.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(appimage_test).step);
 
     // zig build test-frontend: the page's own logic (the Markdown renderer,
     // what the notes list decides), in Node. Needs `node` (22 or newer).

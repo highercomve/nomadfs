@@ -185,6 +185,9 @@ so the two devices find each other again after a restart. `nodeOpen` dials those
     `aarch64-android` and `x86_64-android`, apart from the desktop's `x86_64-linux`.
   - **deb, rpm, a build from source** (`manual`): the page links the release; the package manager
     updates it.
+- **AppImage**: a second process serves the app its own file, and `systemctl stop` or a logout ends
+  both at once. The app keeps its program in memory whole (`appimage.zig`, about 6 MB, 2 to 4 more
+  than it would otherwise use), so it can still unmount its folder and end cleanly.
 
 ## 5. Building
 

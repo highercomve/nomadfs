@@ -13,6 +13,7 @@ const app = @import("oriel_app");
 const commands = @import("commands.zig");
 const downloads = @import("downloads.zig");
 const tray = @import("tray.zig");
+const appimage = @import("appimage.zig");
 const background = @import("background.zig");
 const media = @import("media.zig");
 const updates = @import("updates.zig");
@@ -666,6 +667,7 @@ fn stopLongWork() void {
 }
 
 pub fn main(init: std.process.Init) !u8 {
+    appimage.keepInMemory();
     nvidiaRenderer();
     initDataDirs();
     commands.before_node_close = stopLongWork;
