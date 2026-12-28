@@ -271,6 +271,9 @@ pub fn build(b: *std.Build) void {
     // deps.mmd, files.dot). `zig build atlas -- --check` fails on layer breaks.
     _ = zigatlas.addAtlasStep(b, .{
         .roots = &.{ "src", "nomadfs-gui/src" },
+        // Arenas that enter where zigatlas sees no caller: the app's commands
+        // (Oriel calls them) and a source of off-site copies (a function pointer).
+        .arenas = &.{ "nomadfs-gui/src/main.zig:gpa", "src/fs/offsite.zig:a" },
         .layers = &.{
             .{ .name = "frontend", .paths = &.{ "src/main.zig", "src/leak_check.zig", "src/swarm_cli.zig", "src/mobile", "nomadfs-gui/src" }, .thin = true },
             .{ .name = "node", .paths = &.{ "src/root.zig", "src/node.zig", "src/reconnect.zig", "src/settings.zig", "src/key_rotation.zig", "src/node_info.zig", "src/webdav.zig", "src/webdav", "src/webdav_mount.zig", "src/swarm_api.zig" } },
