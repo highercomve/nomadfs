@@ -5,11 +5,11 @@
     .fingerprint = 0x5f521d4994d41c7c,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
-        // Oriel v0.22.2. To build against a local checkout instead:
+        // Oriel v0.22.3. To build against a local checkout instead:
         // zig build --fork=../../oriel
         .oriel = .{
-            .url = "https://github.com/highercomve/Oriel/archive/refs/tags/v0.22.2.tar.gz",
-            .hash = "oriel-0.22.2-K1NO5eSNBgF9qD6NHQQpzo3lBefudELkBx-sBoFvTL-N",
+            .url = "https://github.com/highercomve/Oriel/archive/refs/tags/v0.22.3.tar.gz",
+            .hash = "oriel-0.22.3-K1NO5RiRBgGSGmj7bzu3X2vg_slbvgFdECRiFRkKOQXp",
         },
         // The NomadFS core: same sources the CLI, the C ABI and the mobile
         // bindings build from.
