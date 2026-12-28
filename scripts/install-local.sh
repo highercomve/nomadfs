@@ -18,6 +18,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$here"
+. scripts/stop-app.sh
 
 fork=()
 [ -n "${ORIEL_FORK:-}" ] && fork=(--fork="$(realpath "$ORIEL_FORK")")
@@ -34,12 +35,9 @@ if [ -z "${NO_CLI:-}" ]; then
   zig build -Doptimize=ReleaseSafe
 fi
 
-# Stop the running copy (the AppImage runtime and the app inside it).
 if pgrep -x nomadfs-gui >/dev/null; then
   echo "Stopping the running NomadFS"
-  pkill -x nomadfs-gui || true
-  for _ in $(seq 50); do pgrep -x nomadfs-gui >/dev/null || break; sleep 0.1; done
-  pkill -9 -x nomadfs-gui 2>/dev/null || true
+  stop_app
 fi
 
 mkdir -p ~/.local/bin

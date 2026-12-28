@@ -18,6 +18,7 @@
 # first: scripts/deploy-servers.sh), so the benchmark runs the code under test.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+. scripts/stop-app.sh
 
 path=${1:?usage: bench-devices.sh <swarm path|-> [reader ...]}
 shift
@@ -51,8 +52,7 @@ run_on() {
       local was_running=
       if pgrep -x nomadfs-gui >/dev/null; then
         was_running=1
-        pkill -x nomadfs-gui || true
-        for _ in $(seq 50); do pgrep -x nomadfs-gui >/dev/null || break; sleep 0.1; done
+        stop_app
       fi
       local rc=0
       ./zig-out/bin/nomadfs "${bench_args[@]}" --config ~/.nomadfs/nomadfs.conf 2>"$out/ridge.err" || rc=$?
