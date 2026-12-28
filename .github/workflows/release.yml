@@ -138,9 +138,9 @@ jobs:
           cp out/windows/bin/nomadfs.exe "dist/nomadfs-$V-x86_64-windows.exe"
       - name: WebView2 loader (NuGet, as `oriel webview2` gets it)
         run: |
-          ver=$(curl -fsSL https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/index.json |
+          ver=$(curl -fsSL --retry 5 --retry-all-errors https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/index.json |
             jq -r '[.versions[] | select(test("-") | not)] | last')
-          curl -fsSL -o "$RUNNER_TEMP/wv2.nupkg" \
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/wv2.nupkg" \
             "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$ver/microsoft.web.webview2.$ver.nupkg"
           unzip -q -o "$RUNNER_TEMP/wv2.nupkg" 'runtimes/win-x64/native/WebView2Loader.dll' -d "$RUNNER_TEMP/wv2"
           echo "WEBVIEW2_LOADER=$RUNNER_TEMP/wv2/runtimes/win-x64/native/WebView2Loader.dll" >> "$GITHUB_ENV"
@@ -164,7 +164,13 @@ jobs:
       - name: Android SDK (platform, build tools, NDK)
         run: |
           sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" "build-tools;35.0.0" "ndk;$NDK_VERSION" >/dev/null
+          # Retried: a damaged download (the NDK is large) failed a release.
+          for i in 1 2 3 4 5; do
+            if yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" "build-tools;35.0.0" "ndk;$NDK_VERSION" >/dev/null; then break; fi
+            [ "$i" -lt 5 ] || exit 1
+            echo "::warning::installing the Android SDK failed (attempt $i), retrying"
+            sleep $((i * 10))
+          done
           echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$sdk/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
       # Gradle itself, which the wrapper downloads (through GitHub's release
@@ -321,7 +327,13 @@ jobs:
       - name: Android SDK (platform, build tools, NDK)
         run: |
           sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" "build-tools;35.0.0" "ndk;$NDK_VERSION" >/dev/null
+          # Retried: a damaged download (the NDK is large) failed a release.
+          for i in 1 2 3 4 5; do
+            if yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" "build-tools;35.0.0" "ndk;$NDK_VERSION" >/dev/null; then break; fi
+            [ "$i" -lt 5 ] || exit 1
+            echo "::warning::installing the Android SDK failed (attempt $i), retrying"
+            sleep $((i * 10))
+          done
           echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$sdk/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
       # Gradle itself, which the wrapper downloads (through GitHub's release
