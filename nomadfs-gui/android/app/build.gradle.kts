@@ -14,8 +14,8 @@ android {
         applicationId = "com.foreachdeveloper.nomadfs"
         minSdk = 29
         targetSdk = 36
-        versionCode = 806
-        versionName = "0.8.6"
+        versionCode = 807
+        versionName = "0.8.7"
         // The Play build's libraries keep their debug info (-Dplay-store):
         // the bundle carries it as native debug symbols for Play's crash
         // reports. Other builds come stripped, with nothing to extract.
