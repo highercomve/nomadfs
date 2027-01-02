@@ -66,7 +66,7 @@ jobs:
           test -f "$HOME/.local/share/applications/com.foreachdeveloper.nomadfs.desktop"
           "$HOME/.local/bin/nomadfs" --version
   macos:
-    runs-on: [self-hosted, m1-pantacor]
+    runs-on: m1-pantacor
     steps:
       - uses: actions/checkout@v4
         with:
